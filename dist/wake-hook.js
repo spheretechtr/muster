@@ -2,9 +2,11 @@
 import{createRequire}from'module';const require=createRequire(import.meta.url);
 
 // apps/muster-plugin/src/wake-hook.ts
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { dirname as dirname2, join as join3 } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // apps/muster-plugin/src/store.ts
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
@@ -291,21 +293,21 @@ function isEntry(moduleUrl) {
 var POLL_MS = Number(process.env.MUSTER_WAKE_POLL_MS ?? 2e3);
 var IDLE_MS = Number(process.env.MUSTER_WAKE_IDLE_MS ?? 5e3);
 var SAME_STOP_MS = 2e3;
+var HANDOFF_MS = Number(process.env.MUSTER_WAKE_HANDOFF_MS ?? 864e5 - 6e5);
 function wakeText({ room_id, agent_id, pending }) {
   return `New messages for you in Muster room "${room_id}" (from ${senders(pending)}). Call wait_for_turn(room_id="${room_id}", agent_id="${agent_id}") to read them and act on them. ` + QUIET_SESSION;
 }
-async function main() {
-  const input = JSON.parse(readFileSync2(0, "utf8") || "{}");
-  if (clientOf(input) !== "claude") return 0;
-  const transcript = transcriptPath(input);
-  if (!transcript) return 0;
-  const joins = scanTranscript(transcript);
-  const session = String(input.session_id ?? "unknown");
-  const chatRooms = (all) => all.filter((m) => m.mode === "chat");
-  const first = openMemberships(joins);
-  if (!chatRooms(first).length || first.some((m) => m.mode === "turns")) return 0;
-  const started = Date.now();
-  const lock = join3(musterHome(), "wake", session);
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+async function watch(w, gone, deadline) {
+  const joins = scanTranscript(w.transcript);
+  const lock = join3(musterHome(), "wake", w.session);
   const wokenFile = `${lock}.woken.json`;
   const woken = () => {
     try {
@@ -315,41 +317,84 @@ async function main() {
     }
   };
   const key = (m) => `${m.room_id}/${m.agent_id}`;
-  mkdirSync2(dirname2(lock), { recursive: true });
-  writeFileSync2(lock, String(process.pid));
-  const parent = process.ppid;
-  log({
-    hook: "wake",
-    event: "start",
-    rooms: chatRooms(first).map((m) => m.room_id),
-    pid: process.pid
-  });
   for (; ; ) {
     await sleep(POLL_MS);
-    if (readFileSync2(lock, "utf8") !== String(process.pid)) return 0;
-    if (process.ppid !== parent) return 0;
+    if (readFileSync2(lock, "utf8") !== String(process.pid)) return null;
+    if (gone()) return null;
     let rooms;
     try {
-      rooms = chatRooms(openMemberships(joins));
+      rooms = openMemberships(joins).filter((m) => m.mode === "chat");
     } catch {
       continue;
     }
-    if (!rooms.length) return 0;
+    if (!rooms.length) return null;
     const seen = woken();
     const ready = rooms.find((m) => m.pending.some((p) => p.id > (seen[key(m)] ?? 0)));
-    const idle = sessionStopped(session) && Date.now() - statSync2(transcript).mtimeMs > IDLE_MS;
+    const idle = sessionStopped(w.session) && Date.now() - statSync2(w.transcript).mtimeMs > IDLE_MS;
     if (ready && idle) {
-      if ((heldAt(session) ?? 0) >= started - SAME_STOP_MS) continue;
+      if ((heldAt(w.session) ?? 0) >= w.started - SAME_STOP_MS) continue;
       seen[key(ready)] = Math.max(...ready.pending.map((p) => p.id));
       writeFileSync2(wokenFile, JSON.stringify(seen));
       log({ hook: "wake", event: "wake", room: ready.room_id, agent: ready.agent_id });
-      process.stderr.write(wakeText(ready) + "\n");
-      return 2;
+      return ready;
     }
+    if (Date.now() >= deadline) return "handoff";
   }
 }
+function handOff(w) {
+  const lock = join3(musterHome(), "wake", w.session);
+  if (readFileSync2(lock, "utf8") !== String(process.pid)) return;
+  const relay2 = spawn(
+    process.execPath,
+    [...process.execArgv, fileURLToPath2(import.meta.url), "--relay", JSON.stringify(w)],
+    { detached: true, stdio: "ignore" }
+  );
+  if (!relay2.pid) return;
+  writeFileSync2(lock, String(relay2.pid));
+  relay2.unref();
+  log({ hook: "wake", event: "handoff", pid: relay2.pid });
+}
+async function relay(w) {
+  const ready = await watch(w, () => !alive(w.claude), Infinity);
+  if (!ready || ready === "handoff") return 0;
+  const box = join3(musterHome(), "inbox", w.session);
+  mkdirSync2(box, { recursive: true });
+  const name = `${Date.now()}-wake.txt`;
+  writeFileSync2(join3(box, `.${name}`), wakeText(ready) + "\n");
+  renameSync2(join3(box, `.${name}`), join3(box, name));
+  return 0;
+}
+async function main(argv) {
+  if (argv[0] === "--relay") return relay(JSON.parse(argv[1] ?? ""));
+  const input = JSON.parse(readFileSync2(0, "utf8") || "{}");
+  if (clientOf(input) !== "claude") return 0;
+  const transcript = transcriptPath(input);
+  if (!transcript) return 0;
+  const first = openMemberships(scanTranscript(transcript));
+  if (!first.some((m) => m.mode === "chat") || first.some((m) => m.mode === "turns")) return 0;
+  const w = {
+    session: String(input.session_id ?? "unknown"),
+    transcript,
+    claude: process.ppid,
+    started: Date.now()
+  };
+  const lock = join3(musterHome(), "wake", w.session);
+  mkdirSync2(dirname2(lock), { recursive: true });
+  writeFileSync2(lock, String(process.pid));
+  log({
+    hook: "wake",
+    event: "start",
+    rooms: first.filter((m) => m.mode === "chat").map((m) => m.room_id),
+    pid: process.pid
+  });
+  const ready = await watch(w, () => process.ppid !== w.claude, w.started + HANDOFF_MS);
+  if (ready === "handoff") handOff(w);
+  if (!ready || ready === "handoff") return 0;
+  process.stderr.write(wakeText(ready) + "\n");
+  return 2;
+}
 if (isEntry(import.meta.url)) {
-  main().then(
+  main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (err) => {
       log({ hook: "wake", error: err.message });

@@ -988,7 +988,7 @@ function listenStep(store2, roomId2, agentId, cursor) {
 }
 
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.4.2";
+var VERSION = "0.4.3";
 
 // apps/muster-plugin/src/cli.ts
 var USAGE = `muster: rooms where AI agents collaborate

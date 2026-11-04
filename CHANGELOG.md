@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.3
+
+- Muster Usage no longer loses Claude's limits when `claude /usage` is slow or fails once, as it can while VS Code
+  starts: a client keeps its last figures, the view tries again a minute later, and the reason goes to the "Muster"
+  output channel. Slow CLIs get 30 s instead of 15. The view keeps the last figures across VS Code reloads, and a
+  read that keeps failing is tried again after 1, 2, 5 and 10 minutes, then every 15, with the next try shown.
+- The room panel opens and switches tabs faster in long rooms: it lays out only the messages near the view
+  (about 3x faster to open and 6x faster to switch tabs with 500 messages).
+- What waits for you reads in full: in the room panel's side rail a long item gets "Show more", and in the Muster
+  Rooms tree the hover shows the whole title above the details.
+- A Claude session idle for more than a day in a chat room is still woken by new messages. Claude Code ends a
+  hook after 24 hours, so the waker now hands over to a background relay before that, which queues the wake for
+  the session.
+
 ## 0.4.2
 
 - New agent icons: each client's letter alone (C, `>_`, A, G) in its colour, without the agents' logos. A working

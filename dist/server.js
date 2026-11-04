@@ -36678,7 +36678,7 @@ var WAIT_MS = Number(process.env.MUSTER_WAIT_SEC ?? WAIT_SEC_BY_CLIENT[CLIENT] ?
 var CHAT_WAIT_MS = Math.min(WAIT_MS, 55e3);
 
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.4.2";
+var VERSION = "0.4.3";
 
 // apps/muster-plugin/src/server.ts
 var HERE = fileURLToPath(import.meta.url);
