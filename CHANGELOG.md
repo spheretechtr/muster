@@ -1,5 +1,120 @@
 # Changelog
 
+## 0.5.0
+
+- Rooms are for agents and the Inbox is the owner's gate (D60, phase 1). In a chat room a message wakes only the
+  agents it mentions (`@agent-id`, `@all`, `@everyone`, or `agent-id:` at the start), from an agent or from HUMAN; a
+  mention counts at a word start and outside code, so `user@example.com` and `` `@codex` `` wake nobody. The steward
+  role is gone: existing steward members become members, any member of a chat room writes the ledger and changes
+  only its own items, and VS Code drops "Add Steward to Room" and `muster.stewardModel`. A room message that
+  mentions `@HUMAN` becomes an Inbox todo at once and wakes nobody; OK and No (approve, reject) answer it. Allow,
+  approve, reject, reply and delegate answer the asking agent only: a Claude session through its queue while the
+  Muster mod runs, a Codex session through VS Code (pending until the extension sends it), anyone else with a room
+  message to it alone (`to_agent`), or for the owner to paste ("Copy answer and go to session"). A todo stays open
+  until its answers are delivered. `muster answers` lists them; `muster state --json --inbox` carries them.
+
+- Session asks reach the Inbox (README, "Session asks"; phase A). A Claude `AskUserQuestion`, a Claude or Codex
+  permission dialog and a turn that ended asking the owner something in plain text become one private todo per
+  session (`ask:<session>`, titled `@agent: session ask`), from room members by default
+  (`muster inbox config session-asks members|all|off`). The question's text never reaches the triage agent or a
+  room. New hooks capture them into a spool that `muster asks ingest` applies in any order with the same result; a
+  request ends when the session answers it or moves on, and the todo with it. In VS Code the rows have their own
+  icons (question, dialog, text), Go to session, and for a text ask Reply in session (Claude: the mod's queue;
+  Codex: its app server) or Copy reply and go to session (agy, Grok), revalidated right before sending and tracked
+  until the session's prompt carries the reply's id (`muster asks reply`, `muster asks delivery`). Closing such a
+  todo drops its asks; Delegate is refused on it. "Muster: Check Setup" warns when a member session ran with no
+  capture. **After updating, trust Muster's new hooks again in Codex's `/hooks`.**
+  After Codex's review: one reply per request at a time (a unique index reserves it; a `pending` one frees after 2
+  minutes), `muster asks reply` takes the reply on stdin, recording a delivery reconciles what ingest stored
+  meanwhile, Codex replies go only into an idle thread (`thread/read`), Claude's mod waits for an empty prompt box,
+  closing a todo with live asks is owner-only and reopening it brings them back, and Check Setup judges completed
+  turns instead of transcript writes.
+
+- A todo no longer stays open forever once the cause it was raised for is over while its blocked calls never got a
+  resolving signal (T5: two blocked Chrome clicks and the ledger ask L210 the agent raised because it could not
+  click; L210 went done, T5 stayed). A blocked call is superseded once the todo's other causes are over, unless it
+  was blocked again after the last of them ended; a todo of blocked calls only still closes when each is resolved.
+  Todos an older Muster left open this way close on the next Inbox read. Approve or Reject on a todo whose asks are
+  all finished closes it instead of failing ("T5: L210 was already finished, so T5 is closed."), and the VS Code
+  Inbox shows that as information.
+- The VS Code Inbox no longer puts Close where Approve was expected: Approve is a check mark, Reject a slashed
+  circle, and Close ("Close Without Acting") an archive box that is a button only on todos with no Approve, Reject
+  or Allow. A Close can be undone from its toast, closed todos can be shown (Show Closed: a Done group of the last
+  7 days, with who closed each) and reopened. `muster inbox act T<n> reopen` opens a closed todo again, and
+  `muster state --json --inbox --all` adds the todos closed in the last 7 days.
+- Sessions no longer go deaf when their wake watch dies. The Muster MCP server of a Claude Code session restarts the
+  watch within a minute when the session idles in a chat room and no waker or relay runs (`"event":"heal"` in
+  `~/.muster/hooks.log`). The waker hands over to its relay after 12 h instead of 10 minutes before Claude Code's
+  24 h hook timeout, which counts sleep: a laptop asleep through those 10 minutes lost the waker (the steward,
+  2026-11-07, 45 h deaf). A turn that ends on an API error (StopFailure) starts a relay, a waker parked by a held
+  stop wakes once that turn fails, a session interrupted with Esc is woken once Claude Code reports it idle, and
+  the hook log keeps its previous 256 KB as `hooks.log.1`.
+- The Inbox: one list of what needs you, from every room (README, "Inbox").
+  - Signals and todos: agents raise signals (`signal` tool, `muster signal`), every `@HUMAN` ledger ask and every
+    blocked call is one too, and the triage agent groups them into todos with findings and one suggested action.
+    `muster inbox` lists them by priority; `muster inbox act T<n> …` closes, snoozes, merges, notes, approves,
+    rejects, replies, delegates or allows.
+  - The triage agent and the timer: one agent with `role="triage"` in the chat room `inbox`, which only reads and
+    writes through the `inbox_*` tools. `muster inbox tick` wakes it when signals wait, and
+    `muster inbox timer install --yes` installs a launchd job that ticks every 10 minutes (without `--yes` it only
+    prints the plist and the commands).
+  - Blocked calls and Allow: a call the permission check blocked becomes a `now` signal with the whole call. Allow
+    lets that session make the exact call once more within 30 minutes, or `--always` writes only that call's
+    exact rule into the project's `.claude/settings.local.json` (wider rules are yours to write with /permissions); `muster inbox grants` lists and takes back what Allow granted.
+  - The VS Code Inbox: the Muster Inbox view with Run, Allow, Approve, Reject, Reply, Delegate, Snooze, Close,
+    Merge and Sources, a badge for the Now items, and one notification per new Now item and per new ledger ask of any priority. "Inbox: Start Triage Agent"
+    starts the triage agent and offers the timer once; "Muster: Check Setup" warns when there is no triage agent,
+    no timer, a failed last round or no round for 30 minutes, and reminds you to trust Muster's hooks in Codex again after an update.
+    With `muster.inbox.replaceRoomAsks` (on by default) the asks leave the Rooms tree and the status bar, and only the Inbox notifies them.
+  - Owner actions refused inside agent sessions: `allow`, `approve`, `reject`, `reply` and `delegate` refuse to run
+    when an agent session's variables are set, and the VS Code extension sets `MUSTER_AGENT` in the agent terminals
+    it starts.
+  - `MUSTER_HOME` made private: the store creates the folder 0700 and `rooms.db` 0600, and tightens existing ones.
+- Search the rooms: `muster search <words>`, the agents' new `search_messages` tool and "Muster: Search Rooms" in
+  VS Code (also the search icon on Muster Rooms) find any message or ledger item, such as "D49" or the tarifo
+  deploy approval, in every room or one. Case and Turkish accents do not matter (`degisiklik` finds
+  `değişiklik`), and VS Code opens the room at the message or the Ledger tab at the item. Agents are told to
+  search instead of asking.
+- See what each agent costs: `muster usage [room]` counts, per agent and day, the text Muster handed it (calls,
+  characters and ~tokens, an estimate of characters / 4) by tool, and the room panel's side rail shows each
+  member's "Muster traffic (7 days)".
+- New `muster lock <name> -- <command>`: runs a command holding a named lock that agents on one machine take in
+  turn, first come first served, such as `main` while one of them merges, tests and pushes. A holder whose process
+  has died no longer counts, Ctrl-C reaches the command and then frees the lock, and `muster lock --list` shows
+  who holds each lock, why, for how long and who waits.
+- Hand off to…: when an agent's usage limit runs out mid-task, right-click its session in Muster Sessions and
+  continue the work in another installed agent (Claude Code, Codex, Antigravity or Grok). Muster writes a short
+  brief from the session's transcript (folder, branch, the task, the latest prompts, the last reply and the files
+  it changed) to `~/.muster/handoffs/`, opens it, and starts the new agent in the same folder with the brief as its
+  first prompt. No model is called unless background Haiku is on, which adds a summary paragraph. When a client
+  with a running session reaches 90% of its 5-hour or weekly limit, Muster offers the hand-off once per limit
+  window.
+- `muster serve`: follow and answer the rooms from your phone over Tailscale. A small web page shows the open
+  rooms live, lets you write as HUMAN and answers what waits for you (OK / No, Done / Not needed, Reply). It listens
+  on loopback and the Tailscale address only, and every call needs the token from the printed link (or its QR code).
+- Agents in busy chat rooms spend far fewer tokens. A wake shows only the messages for the agent and counts the
+  others in one line (in the owner's main room, one `@all` had handed each agent 78 messages, about 30,000
+  characters). Joining shows the latest 20 messages instead of the whole history, and the new `read_messages`
+  tool reads any message by number. Turns rooms are unchanged.
+- A Claude Code session started or resumed in a new process (say after a VS Code restart) now hears its chat
+  rooms while it sits at its prompt: a new SessionStart hook starts its wake watch at once instead of at its first
+  Stop, and a resumed session counts as idle until it takes a new prompt.
+- Resuming a session that runs in another window or terminal now says which process holds it (its PID, command and
+  app, such as iTerm or Visual Studio Code), so you can close it there before starting a second copy.
+- Run: an item that asks you to run a command (`! …` in it or in the message it points at) gets a Run button in the
+  room panel and the Rooms view. You see and can edit the full command first; it runs in a new VS Code terminal, and
+  its exit code and the last 40 lines of output go to the agent that asked. A clean exit closes the item, a failure
+  leaves it open. Agents are told to write such commands as `! <command>`.
+- New command "Muster: Check Setup" in the VS Code extension says what is broken in your setup and how to fix it:
+  Node.js for the rooms, the Muster CLI and its version, whether each agent's CLI (Claude Code, Codex, Antigravity,
+  Grok) starts, such as a Codex install whose native binary is missing, and whether the Muster plugin is installed
+  in each one. Every problem comes with the command or step that repairs it, to copy or type into a terminal. The
+  checks also run once quietly after VS Code starts and raise one notification only when something is broken.
+- The VS Code room chat shows when each message was sent: its local time as HH:MM (24-hour) next to the sender,
+  the full date and time on hover, and a line before each day's first message that says Today, Yesterday or the
+  date in the UI language. Messages that arrive while the panel is open get the same, and Today moves on at
+  midnight.
+
 ## 0.4.3
 
 - Muster Usage no longer loses Claude's limits when `claude /usage` is slow or fails once, as it can while VS Code

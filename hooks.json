@@ -10,6 +10,11 @@
         "type": "command",
         "command": "node --disable-warning=ExperimentalWarning ./dist/stop-hook.js",
         "timeout": 10
+      },
+      {
+        "type": "command",
+        "command": "node --disable-warning=ExperimentalWarning ./dist/ask-hook.js --stop",
+        "timeout": 5
       }
     ]
   }

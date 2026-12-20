@@ -2,24 +2,2936 @@
 import{createRequire}from'module';const require=createRequire(import.meta.url);
 
 // apps/muster-plugin/src/cli.ts
+import { readFileSync as readFileSync10 } from "node:fs";
 import { parseArgs } from "node:util";
+import { dirname as dirname9, join as join13, resolve as resolve3 } from "node:path";
 import { setTimeout as sleep2 } from "node:timers/promises";
 
 // apps/muster-plugin/src/store.ts
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
-import { mkdirSync } from "node:fs";
-import { dirname as dirname2 } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes as randomBytes4 } from "node:crypto";
+import { mkdirSync as mkdirSync3, readFileSync as readFileSync2, renameSync as renameSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname as dirname3, join as join4 } from "node:path";
 
 // apps/muster-plugin/src/home.ts
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { closeSync, existsSync as existsSync2, mkdirSync, openSync, realpathSync as realpathSync2, renameSync as renameSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { basename, dirname, join as join2, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+// apps/muster-plugin/src/hook-base.ts
+import { appendFileSync, chmodSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 var musterHome = () => process.env.MUSTER_HOME ?? join(homedir(), ".muster");
-var dbPath = () => join(musterHome(), "rooms.db");
+function tighten(path, mode) {
+  try {
+    if (statSync(path).mode & 63) chmodSync(path, mode);
+  } catch {
+  }
+}
+function log(entry, home = musterHome()) {
+  const path = join(home, "hooks.log");
+  try {
+    if (existsSync(path)) {
+      if (statSync(path).size > 256 * 1024) renameSync(path, `${path}.1`);
+      else tighten(path, 384);
+    }
+    appendFileSync(path, JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), ...entry }) + "\n", {
+      mode: 384
+    });
+  } catch {
+  }
+}
+
+// apps/muster-plugin/src/home.ts
+var dbPath = () => join2(musterHome(), "rooms.db");
+function mayTightenFolder(dir, home = homedir2()) {
+  if (basename(resolve(dir)) !== ".muster") return false;
+  try {
+    const real = realpathSync2(dir);
+    const user = realpathSync2(home);
+    return real !== user && !(user + sep).startsWith(real.endsWith(sep) ? real : real + sep);
+  } catch {
+    return false;
+  }
+}
+function ensurePrivateHome(home = musterHome()) {
+  mkdirSync(home, { recursive: true, mode: 448 });
+  if (mayTightenFolder(home)) tighten(home, 448);
+}
+function preparePrivateDb(path) {
+  const dir = dirname(path);
+  if (resolve(dir) === resolve(musterHome())) ensurePrivateHome(dir);
+  else mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!existsSync2(path)) {
+    try {
+      closeSync(openSync(path, "wx", 384));
+    } catch {
+    }
+  }
+}
+function tightenDb(path) {
+  for (const f of [path, `${path}-wal`, `${path}-shm`]) tighten(f, 384);
+}
+
+// apps/muster-plugin/src/lock.ts
+import { spawn } from "node:child_process";
+import { constants } from "node:os";
+var LOCK_HEARTBEAT_MS = 1e4;
+var LOCK_STALE_MS = 6e4;
+var LOCK_HELD_ENV = "MUSTER_LOCK_HELD";
+var LOCK_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+var Locks = class {
+  db;
+  now;
+  alive;
+  constructor(db, opts) {
+    this.db = db;
+    this.now = opts.now;
+    this.alive = opts.alive ?? processAlive;
+  }
+  /** Queues a ticket for the lock; tryAcquire takes the lock when it is the ticket's turn. */
+  enqueue(name, input) {
+    if (!LOCK_NAME.test(name))
+      throw new Error(`Invalid lock name "${name}": use 1-40 letters, digits, ".", "_" or "-".`);
+    const now = this.now();
+    const { lastInsertRowid } = this.db.prepare(
+      "INSERT INTO locks (name, who, why, pid, queued_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(name, input.who, input.why, input.pid, now, now);
+    return this.ticket(Number(lastInsertRowid));
+  }
+  /**
+   * Takes the lock for the ticket when nobody holds it and no earlier live waiter that still polls is queued.
+   * Refreshes the ticket's heartbeat. Throws when the ticket is gone (its lock was broken).
+   */
+  tryAcquire(id) {
+    return this.tx(() => {
+      const mine = this.ticket(id);
+      if (!mine) throw new Error(`Lock ticket ${id} is no longer queued (the lock was broken).`);
+      const now = this.now();
+      this.db.prepare("UPDATE locks SET heartbeat_at = ? WHERE id = ?").run(now, id);
+      const lock = this.view(mine.name);
+      if (!lock.holder) {
+        const first = lock.waiters.find(
+          (t) => t.id === id || now - t.heartbeat_at <= LOCK_STALE_MS
+        );
+        if (first?.id === id) {
+          this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(now, id);
+          return { acquired: true, lock: this.view(mine.name) };
+        }
+      }
+      return { acquired: lock.holder?.id === id, lock };
+    });
+  }
+  /** Records that the ticket's process still runs; false when the ticket is gone. */
+  heartbeat(id) {
+    return Number(
+      this.db.prepare("UPDATE locks SET heartbeat_at = ? WHERE id = ?").run(this.now(), id).changes
+    ) > 0;
+  }
+  /** Gives the lock up, or leaves the queue. */
+  release(id) {
+    this.db.prepare("DELETE FROM locks WHERE id = ?").run(id);
+  }
+  /** Drops a lock's holder by hand (a hung process); the next waiter goes. Returns the dropped ticket. */
+  breakHolder(name) {
+    return this.tx(() => {
+      const { holder } = this.view(name);
+      if (holder) this.release(holder.id);
+      return holder;
+    });
+  }
+  /** Every lock with a holder or waiters, by name. */
+  list() {
+    return this.tx(() => {
+      const names = this.db.prepare("SELECT DISTINCT name FROM locks ORDER BY name").all();
+      return names.map(({ name }) => this.view(name)).filter((l) => l.holder || l.waiters.length);
+    });
+  }
+  /** The lock's live tickets; removes those whose process is dead. Callers are inside tx. */
+  view(name) {
+    const tickets = this.db.prepare("SELECT * FROM locks WHERE name = ? ORDER BY id").all(name);
+    const live = tickets.filter((t) => {
+      if (this.alive(t.pid)) return true;
+      this.release(t.id);
+      return false;
+    });
+    return {
+      name,
+      holder: live.find((t) => t.acquired_at !== null) ?? null,
+      waiters: live.filter((t) => t.acquired_at === null)
+    };
+  }
+  ticket(id) {
+    return this.db.prepare("SELECT * FROM locks WHERE id = ?").get(id);
+  }
+  tx(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+};
+function age(ms) {
+  const s = Math.max(0, Math.floor(ms / 1e3));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+}
+function who(t) {
+  return t.why ? `${t.who} (${t.why})` : t.who;
+}
+function stale(t, now) {
+  return now - t.heartbeat_at > LOCK_STALE_MS ? `, no heartbeat for ${age(now - t.heartbeat_at)}` : "";
+}
+function describeWait(lock, id, now) {
+  const ahead = lock.waiters.findIndex((t) => t.id === id);
+  const queue = ahead > 0 ? `${ahead} ahead of you` : "you are next";
+  if (!lock.holder) return `${lock.name} is free; ${queue}`;
+  const { holder } = lock;
+  return `${lock.name} is held by ${who(holder)} for ${age(now - (holder.acquired_at ?? now))}${stale(holder, now)}; ${queue}`;
+}
+function formatLocks(locks, now) {
+  if (!locks.length) return "No locks held.";
+  return locks.flatMap((lock) => [
+    lock.holder ? `${lock.name}  held by ${who(lock.holder)} for ${age(now - (lock.holder.acquired_at ?? now))}, pid ${lock.holder.pid}${stale(lock.holder, now)}` : `${lock.name}  free`,
+    ...lock.waiters.map(
+      (t, i) => `  ${i + 1}. ${who(t)}, waiting ${age(now - t.queued_at)}, pid ${t.pid}${stale(t, now)}`
+    )
+  ]).join("\n");
+}
+var SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+async function runLocked(locks, opts) {
+  const [file, ...args] = opts.command;
+  if (!file) throw new Error("Give the command to run after --.");
+  const now = opts.now ?? Date.now;
+  const held = (process.env[LOCK_HELD_ENV] ?? "").split(",").filter(Boolean);
+  const ticket = held.includes(opts.name) ? null : locks.enqueue(opts.name, { who: opts.who, why: opts.why, pid: process.pid });
+  let released = false;
+  const release = () => {
+    if (released || !ticket) return;
+    released = true;
+    try {
+      locks.release(ticket.id);
+    } catch {
+    }
+  };
+  let child = null;
+  const onSignal = (signal) => {
+    if (child) {
+      child.kill(signal);
+      return;
+    }
+    release();
+    process.exit(128 + constants.signals[signal]);
+  };
+  process.on("exit", release);
+  for (const s of SIGNALS) process.on(s, onSignal);
+  const cleanup = () => {
+    release();
+    process.off("exit", release);
+    for (const s of SIGNALS) process.off(s, onSignal);
+  };
+  if (!ticket) {
+    try {
+      return await run(file, args, process.env, opts.log, (c) => child = c);
+    } finally {
+      cleanup();
+    }
+  }
+  let lostWarned = false;
+  const beat = setInterval(() => {
+    try {
+      if (!locks.heartbeat(ticket.id) && !lostWarned) {
+        lostWarned = true;
+        opts.log(`muster lock: ${opts.name} was broken by hand; the command keeps running`);
+      }
+    } catch {
+    }
+  }, opts.heartbeatMs ?? LOCK_HEARTBEAT_MS);
+  try {
+    const started = now();
+    let state = locks.tryAcquire(ticket.id);
+    if (!state.acquired) {
+      opts.log(`muster lock: ${describeWait(state.lock, ticket.id, now())}`);
+      while (!state.acquired) {
+        await new Promise((resolve4) => setTimeout(resolve4, opts.pollMs ?? 1e3));
+        try {
+          state = locks.tryAcquire(ticket.id);
+        } catch (err) {
+          if (!/database is locked|SQLITE_BUSY/i.test(err.message)) throw err;
+        }
+      }
+      opts.log(`muster lock: got ${opts.name} after ${age(now() - started)}`);
+    }
+    const env = { ...process.env, [LOCK_HELD_ENV]: [...held, opts.name].join(",") };
+    return await run(file, args, env, opts.log, (c) => child = c);
+  } finally {
+    clearInterval(beat);
+    cleanup();
+  }
+}
+function run(file, args, env, log2, started = () => {
+}) {
+  return new Promise((resolve4) => {
+    const child = spawn(file, args, { stdio: "inherit", env });
+    started(child);
+    child.on("error", (err) => {
+      log2(`muster lock: cannot run ${file}: ${err.message}`);
+      resolve4(127);
+    });
+    child.on(
+      "exit",
+      (code, signal) => resolve4(code ?? 128 + (signal ? constants.signals[signal] : 0))
+    );
+  });
+}
+
+// apps/muster-plugin/src/markup.ts
+var PALETTE_SIZE = 6;
+var INLINE = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<![\w@])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)|(?<![\w#&])#(\d+)\b|https?:\/\/[^\s<>"'`]+/g;
+var LINK_TAIL = /[.,;:!?)\]]+$/;
+var ITEM = /^(\s*)([-*•]|\d+[.)])\s+(.*)$/;
+var FENCE = /^\s*```/;
+function parseInline(text) {
+  const out = [];
+  const pushText = (s) => {
+    if (!s) return;
+    const last = out.at(-1);
+    if (last?.type === "text") last.text += s;
+    else out.push({ type: "text", text: s });
+  };
+  let at = 0;
+  for (const m of text.matchAll(INLINE)) {
+    pushText(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    if (m[2] !== void 0) out.push({ type: "code", text: m[2] });
+    else if (m[3] !== void 0) out.push({ type: "bold", children: parseInline(m[3]) });
+    else if (m[4] !== void 0) out.push({ type: "mention", id: m[4] });
+    else if (m[5] !== void 0) out.push({ type: "ref", id: Number(m[5]) });
+    else {
+      const tail = m[0].match(LINK_TAIL)?.[0] ?? "";
+      out.push({ type: "link", url: m[0].slice(0, m[0].length - tail.length) });
+      pushText(tail);
+    }
+  }
+  pushText(text.slice(at));
+  return out;
+}
+function parseMarkup(text) {
+  const blocks = [];
+  let para = [];
+  const flush = () => {
+    if (para.length) blocks.push({ type: "para", lines: para });
+    para = [];
+  };
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (FENCE.test(line)) {
+      flush();
+      const code = [];
+      while (++i < lines.length && !/^\s*```\s*$/.test(lines[i] ?? "")) code.push(lines[i] ?? "");
+      blocks.push({ type: "code", text: code.join("\n") });
+      continue;
+    }
+    const item = line.match(ITEM);
+    if (item) {
+      flush();
+      const [, indent = "", marker = "", rest2 = ""] = item;
+      blocks.push({
+        type: "item",
+        marker: /\d/.test(marker) ? `${marker.slice(0, -1)}.` : "\u2022",
+        depth: Math.floor(indent.replace(/\t/g, "  ").length / 2),
+        inlines: parseInline(rest2.trim())
+      });
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      para.push(parseInline(line.trim()));
+    }
+  }
+  flush();
+  return blocks;
+}
+function colorIndex(sender, memberIds) {
+  const i = memberIds.indexOf(sender);
+  if (i >= 0) return i % PALETTE_SIZE;
+  let hash = 0;
+  for (const c of sender) hash = hash * 31 + c.charCodeAt(0) >>> 0;
+  return hash % PALETTE_SIZE;
+}
+var localTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+var localDay = (ms) => new Date(ms).toLocaleDateString([], {
+  weekday: "long",
+  day: "numeric",
+  month: "long",
+  year: "numeric"
+});
+
+// apps/muster-plugin/src/search.ts
+var MESSAGE_BODY = "new.content";
+var LEDGER_BODY = "new.title || char(10) || new.detail";
+var fold = (sql) => `replace(${sql}, '\u0131', 'i')`;
+var INDEX = `
+CREATE VIRTUAL TABLE search_index USING fts5(
+  room_id UNINDEXED, created_at UNINDEXED, body, tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER search_messages_ai AFTER INSERT ON messages WHEN new.kind != 'system' BEGIN
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+END;
+CREATE TRIGGER search_messages_au AFTER UPDATE OF content ON messages WHEN new.kind != 'system' BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2;
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+END;
+CREATE TRIGGER search_messages_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2;
+END;
+CREATE TRIGGER search_ledger_ai AFTER INSERT ON ledger BEGIN
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+END;
+CREATE TRIGGER search_ledger_au AFTER UPDATE OF title, detail ON ledger BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+END;
+CREATE TRIGGER search_ledger_ad AFTER DELETE ON ledger BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
+END;
+INSERT INTO search_index (rowid, room_id, created_at, body)
+  SELECT id * 2, room_id, created_at, ${fold("content")} FROM messages WHERE kind != 'system';
+INSERT INTO search_index (rowid, room_id, created_at, body)
+  SELECT id * 2 + 1, room_id, created_at, ${fold("title || char(10) || detail")} FROM ledger;
+`;
+function ensureSearchIndex(db) {
+  const exists = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'search_index'").get();
+  if (exists()) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!exists()) db.exec(INDEX);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    if (/no such module: fts5/i.test(err.message)) return;
+    throw err;
+  }
+}
+function searchTerms(query) {
+  return foldText(query).split(/\s+/).map((word) => word.replace(/"/g, "")).map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter((word) => /[\p{L}\p{N}]/u.test(word)).map((word) => `"${word}"*`).join(" ");
+}
+var foldText = (s) => s.replace(/ı/g, "i");
+var OPEN = "";
+var CLOSE = "";
+function search(db, query, { roomId: roomId2, limit = 20 } = {}) {
+  const terms = searchTerms(query);
+  if (!terms) return [];
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'search_index'").get())
+    throw new Error("Search needs SQLite with FTS5, which the Node.js running Muster lacks.");
+  const rows = db.prepare(
+    `SELECT rowid, room_id, created_at, highlight(search_index, 2, '${OPEN}', '${CLOSE}') AS marked
+         FROM search_index
+        WHERE search_index MATCH ? AND (? IS NULL OR room_id = ?)
+        ORDER BY bm25(search_index), created_at DESC, rowid DESC
+        LIMIT ?`
+  ).all(terms, roomId2 ?? null, roomId2 ?? null, Math.max(1, Math.trunc(limit)));
+  const message = db.prepare("SELECT sender, content FROM messages WHERE id = ?");
+  const item = db.prepare("SELECT * FROM ledger WHERE id = ?");
+  return rows.flatMap((row) => {
+    const id = Math.floor(row.rowid / 2);
+    if (row.rowid % 2 === 0) {
+      const m = message.get(id);
+      if (!m) return [];
+      return [
+        {
+          room_id: row.room_id,
+          kind: "message",
+          id,
+          sender: m.sender,
+          created_at: row.created_at,
+          snippet: snippet(m.content, row.marked)
+        }
+      ];
+    }
+    const i = item.get(id);
+    if (!i) return [];
+    return [
+      {
+        room_id: row.room_id,
+        kind: "ledger",
+        id,
+        sender: i.owner,
+        created_at: row.created_at,
+        snippet: snippet(`${i.title}
+${i.detail}`, row.marked),
+        ledger_kind: i.kind,
+        status: i.status,
+        title: i.title,
+        refs: i.refs
+      }
+    ];
+  });
+}
+var BEFORE = 50;
+var LENGTH = 180;
+function snippet(original, marked) {
+  let out = "";
+  let at = 0;
+  for (const c of marked) {
+    if (c === OPEN) out += "\xAB";
+    else if (c === CLOSE) out += "\xBB";
+    else {
+      const next = original.codePointAt(at) ?? 0;
+      const ch = String.fromCodePoint(next);
+      out += ch;
+      at += ch.length;
+    }
+  }
+  const line = out.replace(/\s+/g, " ").trim();
+  const first = line.indexOf("\xAB");
+  let start = Math.max(0, first - BEFORE);
+  if (start > 0) {
+    const space = line.indexOf(" ", start);
+    if (space !== -1 && space < first) start = space + 1;
+  }
+  let end = Math.min(line.length, start + LENGTH);
+  if (end < line.length) {
+    const space = line.lastIndexOf(" ", end);
+    if (space > first) end = space;
+  }
+  return `${start > 0 ? "\u2026" : ""}${line.slice(start, end)}${end < line.length ? "\u2026" : ""}`;
+}
+var pad = (n2) => String(n2).padStart(2, "0");
+var stamp = (ms) => {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+function formatHits(hits, { query, roomId: roomId2 }) {
+  if (!hits.length) return `No messages or ledger items match "${query}".`;
+  const where = roomId2 ? ` in room ${roomId2}` : "";
+  const lines = hits.map((h) => {
+    const room = roomId2 ? [] : [h.room_id];
+    const head = h.kind === "message" ? [`#${h.id} ${h.sender === "human" ? "HUMAN" : h.sender}`, ...room, stamp(h.created_at)] : [
+      `L${h.id} ${h.ledger_kind}, ${h.status}`,
+      ...h.sender ? [h.sender] : [],
+      ...h.refs?.trim() ? [`refs ${h.refs.trim()}`] : [],
+      ...room,
+      stamp(h.created_at)
+    ];
+    return `[${head.join(" \xB7 ")}] ${h.snippet}`;
+  });
+  const n2 = hits.length === 1 ? "1 hit" : `${hits.length} hits`;
+  return [`${n2} for "${query}"${where}, the best first:`, ...lines].join("\n");
+}
+
+// apps/muster-plugin/src/delivered.ts
+var DELIVERED_SCHEMA = `
+CREATE TABLE IF NOT EXISTS delivered (
+  room_id  TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  day      TEXT NOT NULL,
+  tool     TEXT NOT NULL,
+  chars    INTEGER NOT NULL DEFAULT 0,
+  calls    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (room_id, agent_id, day, tool)
+);
+`;
+var tokensEstimate = (chars) => Math.round(chars / 4);
+function localDate(ms) {
+  const d = new Date(ms);
+  const pad2 = (n2) => String(n2).padStart(2, "0");
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+function recordDelivered(db, row) {
+  db.prepare(
+    `INSERT INTO delivered (room_id, agent_id, day, tool, chars, calls) VALUES (?, ?, ?, ?, ?, 1)
+     ON CONFLICT (room_id, agent_id, day, tool) DO UPDATE SET
+       chars = chars + excluded.chars, calls = calls + 1`
+  ).run(row.roomId, row.agentId, localDate(row.at), row.tool, Math.max(0, row.chars));
+}
+var ESTIMATE_NOTE = "~tokens = characters / 4, an estimate";
+function usage(db, { roomId: roomId2, days = 7, now }) {
+  const span = Math.max(1, Math.trunc(days));
+  const start = new Date(now);
+  start.setDate(start.getDate() - (span - 1));
+  const from = localDate(start.getTime());
+  const rows = db.prepare(
+    `SELECT room_id, agent_id, day, tool, chars, calls FROM delivered
+          WHERE day >= ? AND (? IS NULL OR room_id = ?)
+          ORDER BY day DESC, agent_id, chars DESC`
+  ).all(from, roomId2 ?? null, roomId2 ?? null).map((r) => ({ ...r, tokens_estimate: tokensEstimate(r.chars) }));
+  const totals = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const t = totals.get(r.agent_id) ?? {
+      agent_id: r.agent_id,
+      calls: 0,
+      chars: 0,
+      tokens_estimate: 0
+    };
+    t.calls += r.calls;
+    t.chars += r.chars;
+    totals.set(r.agent_id, t);
+  }
+  const agents = [...totals.values()].map((t) => ({ ...t, tokens_estimate: tokensEstimate(t.chars) })).sort((a, b) => b.chars - a.chars || a.agent_id.localeCompare(b.agent_id));
+  return { room_id: roomId2 ?? null, days: span, from, rows, agents, note: ESTIMATE_NOTE };
+}
+var n = (x) => x.toLocaleString("en-US");
+var plural = (x, one) => `${n(x)} ${one}${x === 1 ? "" : "s"}`;
+function formatUsage(u) {
+  const scope = u.room_id ? `room ${u.room_id}` : "all rooms";
+  const head = `MUSTER TRAFFIC, ${scope}, the last ${plural(u.days, "day")} (since ${u.from}; ${u.note})`;
+  if (!u.agents.length) return `${head}
+
+Nothing delivered yet.`;
+  const lines = [head];
+  for (const a of u.agents) {
+    lines.push(
+      "",
+      `${a.agent_id}: ${plural(a.calls, "call")}, ${n(a.chars)} chars, ~${n(a.tokens_estimate)} tokens`
+    );
+    const mine = u.rows.filter((r) => r.agent_id === a.agent_id);
+    for (const day of [...new Set(mine.map((r) => r.day))]) {
+      const tools = mine.filter((r) => r.day === day);
+      const calls = tools.reduce((s, r) => s + r.calls, 0);
+      const chars = tools.reduce((s, r) => s + r.chars, 0);
+      const by = tools.map((r) => `${r.tool} ${r.calls}\xD7 ${n(r.chars)}`).join(", ");
+      lines.push(
+        `  ${day}  ${plural(calls, "call")}, ${n(chars)} chars, ~${n(tokensEstimate(chars))} tokens  (${by})`
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+// apps/muster-plugin/src/asks.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+
+// apps/muster-plugin/src/ask-capture.ts
+import { createHash as createHash2 } from "node:crypto";
+
+// apps/muster-plugin/src/call-summary.ts
+import { createHash } from "node:crypto";
+var SUMMARY_MAX = 200;
+var HIDDEN_CHARS = /(?![\n\t])[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/gu;
+function hiddenCount(value) {
+  if (typeof value === "string") return value.match(HIDDEN_CHARS)?.length ?? 0;
+  if (Array.isArray(value)) return value.reduce((n2, v) => n2 + hiddenCount(v), 0);
+  if (value && typeof value === "object")
+    return Object.entries(value).reduce(
+      (n2, [k, v]) => n2 + hiddenCount(k) + hiddenCount(v),
+      0
+    );
+  return 0;
+}
+var escapeHidden = (text) => text.replace(HIDDEN_CHARS, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+function cap(text, max) {
+  return text.length > max ? text.slice(0, max - 1) + "\u2026" : text;
+}
+var firstString = (input) => Object.values(input).find((v) => typeof v === "string");
+function summarize(toolName, toolInput) {
+  return escapeHidden(rawSummary(toolName, toolInput));
+}
+function rawSummary(toolName, toolInput) {
+  if (toolName === "Bash" && typeof toolInput.command === "string")
+    return cap(toolInput.command, SUMMARY_MAX);
+  const first = firstString(toolInput);
+  if (toolName.startsWith("mcp__"))
+    return cap(first === void 0 ? toolName : `${toolName} ${first}`, SUMMARY_MAX);
+  return cap(first ?? JSON.stringify(toolInput), SUMMARY_MAX);
+}
+function hashedInput(toolName, toolInput) {
+  if (toolName !== "Bash" || typeof toolInput.command !== "string") return toolInput;
+  return toolInput.dangerouslyDisableSandbox === true ? { command: toolInput.command, dangerouslyDisableSandbox: true } : { command: toolInput.command };
+}
+function inputHash(toolName, toolInput) {
+  return createHash("sha1").update(JSON.stringify(hashedInput(toolName, toolInput))).digest("hex");
+}
+var INPUT_STRING_MAX = 2048;
+function cutLength(value) {
+  if (typeof value === "string") {
+    if (value.length <= INPUT_STRING_MAX) return 0;
+    return Number(/…\[(\d+) chars\]$/.exec(value)?.[1] ?? value.length);
+  }
+  if (Array.isArray(value)) return value.reduce((n2, v) => n2 + cutLength(v), 0);
+  if (value && typeof value === "object")
+    return Object.values(value).reduce((n2, v) => n2 + cutLength(v), 0);
+  return 0;
+}
+function fullCall(toolName, toolInput) {
+  const hashed = hashedInput(toolName, toolInput);
+  if (toolName === "Bash" && typeof hashed.command === "string")
+    return escapeHidden(
+      hashed.dangerouslyDisableSandbox ? `${hashed.command}
+(dangerouslyDisableSandbox: true, outside the sandbox)` : hashed.command
+    );
+  return escapeHidden(JSON.stringify(toolInput, null, 2));
+}
+
+// apps/muster-plugin/src/ask-text.ts
+var PREFILTER_TAIL = 600;
+var PLEASANTRY = /^(let me know if (you )?(need|have|want) anything( else)?|anything else|hope (this|that) helps|happy to help)[.!?]*$/i;
+var PROTOCOL = /\b(wait_for_turn|join_room|leave_room|read_messages)\b/;
+var PATTERNS = [
+  ["shall I", /\bshall i\b/i],
+  ["should I", /\bshould i\b/i],
+  ["do you want", /\bdo you want\b/i],
+  ["want me to", /\bwant me to\b/i],
+  ["would you like", /\bwould you like\b/i],
+  ["let me know which", /\blet me know which\b/i],
+  ["ok to", /\b(ok|okay) to\b/i],
+  ["ready to", /\bready to (push|merge|deploy|land)\b/i],
+  ["waiting for your", /\bwaiting for your\b/i],
+  ["your call", /\byour call\b/i],
+  ["approve", /\bapprove\b/i],
+  ["ister misin", /ister misin/i],
+  ["onayl\u0131yor musun", /onaylıyor musun/i],
+  ["devam edeyim mi", /devam edeyim mi/i],
+  ["hangisi", /hangisi/i],
+  ["\u662F\u5426", /是否/],
+  ["\u8981\u4E0D\u8981", /要不要/]
+];
+function own(text) {
+  return text.replace(/```[\s\S]*?(```|$)/g, "\n").replace(/`[^`\n]*`/g, " ").replace(/\bhttps?:\/\/\S+/g, " ").replace(/^\s*>.*$/gm, "");
+}
+function askPrefilter(text) {
+  const tail = own(text).slice(-PREFILTER_TAIL);
+  const last = tail.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).at(-1) ?? "";
+  if (!last) return { hit: false, reason: "empty" };
+  if (PLEASANTRY.test(last.replace(/\s+/g, " "))) return { hit: false, reason: "pleasantry" };
+  if (PROTOCOL.test(last)) return { hit: false, reason: "room protocol" };
+  if (/[?？]/.test(last)) return { hit: true, reason: "question mark" };
+  for (const [reason, pattern] of PATTERNS) if (pattern.test(last)) return { hit: true, reason };
+  return { hit: false, reason: "no ask" };
+}
+function lastParagraph(text, max = 500) {
+  const last = text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).at(-1) ?? "";
+  return last.length <= max ? last : `\u2026${last.slice(last.length - (max - 1))}`;
+}
+
+// apps/muster-plugin/src/ask-capture.ts
+var CAPTURE_LIMITS = {
+  /** ids and generations */
+  id: 200,
+  /** tool names, option labels, notification types */
+  short: 100,
+  question: 500,
+  options: 10,
+  detail: 500,
+  /** a Stop reply: its first textStart and last textEnd characters */
+  text: 2e3,
+  textStart: 600,
+  tail: 2048,
+  path: 1024,
+  /** the whole record, as JSON bytes */
+  record: 16 * 1024
+};
+var AGY_TAIL_BYTES = CAPTURE_LIMITS.tail;
+var sha1 = (text) => createHash2("sha1").update(text).digest("hex");
+function canonical(value) {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+function eventId(record) {
+  return sha1(canonical(record));
+}
+
+// apps/muster-plugin/src/ask-reduce.ts
+import { createHash as createHash3 } from "node:crypto";
+var PRECEDENCE = {
+  live: 0,
+  superseded: 2,
+  answered: 3,
+  replied: 3,
+  ended: 4,
+  dropped: 5
+};
+var SYNTHETIC_EVENTS = ["Promote", "ModIdle", "Sweep", "Drop", "Resolve"];
+var isStatus = (s) => s in PRECEDENCE;
+var isKind = (k) => k === "question" || k === "permission" || k === "text";
+function parseBody(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+var byCapture = (a, b) => a.capture_ms - b.capture_ms || (a.event_id < b.event_id ? -1 : a.event_id > b.event_id ? 1 : 0);
+var subId = (s) => s.sub_agent?.id ?? "";
+var PAIR_AFTER_MS = 2e3;
+var isPermissionPrompt = (r) => r.event === "Notification" && r.client === "claude" && r.fields.notification === "permission_prompt";
+function quiet(r) {
+  return r.event === "Promote" || r.event === "ModIdle" || r.event === "Notification" && r.fields.notification === "idle_prompt" || r.event === "SessionEnd" && r.client === "codex";
+}
+function candidateOf(sorted) {
+  let stopAt = sorted.length - 1;
+  while (stopAt >= 0 && sorted[stopAt].event !== "Stop") stopAt--;
+  const stop = sorted[stopAt];
+  if (!stop || stop.client !== "claude" && stop.client !== "codex" || stop.held) return null;
+  if (sorted.slice(stopAt + 1).some((r) => !quiet(r))) return null;
+  const text = stop.fields.text ?? "";
+  if (!askPrefilter(text).hit) return null;
+  return {
+    hash: createHash3("sha1").update(`${stop.generation}
+${text}`).digest("hex"),
+    generation: stop.generation,
+    text,
+    at: stop.capture_ms,
+    stop_key: stop.fields.stop_key ?? ""
+  };
+}
+function reduceSession(records, rows) {
+  const sorted = [...records].sort(byCapture);
+  const genStart = /* @__PURE__ */ new Map();
+  const seeGen = (gen, at) => {
+    if (!gen) return;
+    const known = genStart.get(gen);
+    if (known === void 0 || at < known) genStart.set(gen, at);
+  };
+  for (const r of sorted) seeGen(r.generation, r.capture_ms);
+  for (const row of rows) seeGen(row.generation, row.created_at);
+  const genKey = (gen, at) => [genStart.get(gen) ?? at, gen];
+  const cmpGen = (a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0);
+  const requests = /* @__PURE__ */ new Map();
+  const floors = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    if (!isKind(row.kind)) continue;
+    requests.set(row.request_id, {
+      request_id: row.request_id,
+      kind: row.kind,
+      generation: row.generation,
+      sub_agent: row.sub_agent_id ? { id: row.sub_agent_id, type: row.sub_agent_type } : null,
+      body: parseBody(row.body),
+      created_at: row.created_at,
+      status: "live",
+      resolved_by: ""
+    });
+    if (isStatus(row.status) && row.status !== "live")
+      floors.set(row.request_id, { status: row.status, resolved_by: row.resolved_by });
+  }
+  const file = (rec, request_id, kind, body, sub = rec.sub_agent) => {
+    if (!request_id) return;
+    const known = requests.get(request_id);
+    requests.set(request_id, {
+      request_id,
+      kind,
+      generation: rec.generation,
+      sub_agent: sub,
+      body,
+      created_at: Math.min(rec.capture_ms, known?.created_at ?? rec.capture_ms),
+      status: "live",
+      resolved_by: ""
+    });
+  };
+  const dialogs = sorted.filter((r) => r.event === "PermissionRequest" && r.client === "claude");
+  const prompts = sorted.filter(isPermissionPrompt);
+  const ran = sorted.filter((r) => r.event === "PostToolUse" || r.event === "PostToolUseFailure");
+  const between = (list, a, b, also = (_) => true) => list.some((x) => byCapture(a, x) < 0 && byCapture(x, b) < 0 && also(x));
+  const dialogOf = (p) => {
+    const mine = dialogs.filter((d) => d.generation === p.generation);
+    const earlier = mine.filter((d) => byCapture(d, p) < 0).filter(
+      (d) => !between(prompts, d, p, (x) => x.generation === p.generation) && !between(
+        ran,
+        d,
+        p,
+        (x) => x.fields.input_hash === d.fields.input_hash && subId(x) === subId(d)
+      )
+    ).at(-1);
+    if (earlier) return earlier;
+    return mine.find(
+      (d) => byCapture(p, d) < 0 && d.capture_ms - p.capture_ms <= PAIR_AFTER_MS && !between(prompts, p, d, (x) => x.generation === p.generation)
+    );
+  };
+  const withdrawn = /* @__PURE__ */ new Set();
+  for (const rec of sorted) {
+    const f = rec.fields;
+    if (rec.kind === "question")
+      file(rec, rec.request_id, "question", {
+        tool: f.tool ?? "",
+        question: f.question ?? "",
+        options: f.options ?? []
+      });
+    else if (rec.kind === "permission")
+      file(rec, rec.request_id, "permission", {
+        tool: f.tool ?? "",
+        detail: f.detail ?? "",
+        input_hash: f.input_hash ?? ""
+      });
+    else if (isPermissionPrompt(rec)) {
+      const id = `perm:${rec.generation}:${rec.capture_ms}`;
+      const dialog = dialogOf(rec);
+      const tool = dialog ? dialog.fields.tool : f.mod_permission?.tool;
+      if (!tool || tool === "AskUserQuestion") {
+        withdrawn.add(id);
+        continue;
+      }
+      file(
+        rec,
+        id,
+        "permission",
+        dialog ? { tool, detail: dialog.fields.detail ?? "", input_hash: dialog.fields.input_hash ?? "" } : { tool, detail: f.mod_permission?.detail ?? "" },
+        dialog ? dialog.sub_agent : null
+      );
+    } else if (rec.event === "Promote")
+      file(rec, rec.request_id, "text", {
+        question: f.question ?? "",
+        why: f.text ?? ""
+      });
+  }
+  for (const id of withdrawn) {
+    requests.delete(id);
+    floors.delete(id);
+  }
+  const resolved = /* @__PURE__ */ new Map();
+  const resolve4 = (r, status, rec, by = rec.event) => {
+    const prev = resolved.get(r.request_id);
+    const stronger = !prev || PRECEDENCE[status] > PRECEDENCE[prev.status] || PRECEDENCE[status] === PRECEDENCE[prev.status] && byCapture(rec, { capture_ms: prev.at, event_id: prev.id }) < 0;
+    if (stronger) resolved.set(r.request_id, { status, at: rec.capture_ms, id: rec.event_id, by });
+  };
+  const all = [...requests.values()];
+  for (const rec of sorted) {
+    const recGen = genKey(rec.generation, rec.capture_ms);
+    const older = (r) => cmpGen(genKey(r.generation, r.created_at), recGen) < 0;
+    const notNewer = (r) => cmpGen(genKey(r.generation, r.created_at), recGen) <= 0;
+    const blocking = (r) => r.kind === "question" || r.kind === "permission";
+    const before = (r) => r.created_at <= rec.capture_ms;
+    switch (rec.event) {
+      case "PostToolUse":
+      case "PostToolUseFailure":
+        for (const r of all) {
+          const sameCall = rec.request_id !== "" && r.request_id === rec.request_id;
+          const sameDialog = r.kind === "permission" && !!r.body.input_hash && r.body.input_hash === rec.fields.input_hash && r.generation === rec.generation && subId(r) === subId(rec) && before(r);
+          if (sameCall || sameDialog) resolve4(r, "answered", rec);
+        }
+        break;
+      case "UserPromptSubmit":
+        for (const r of all)
+          if (older(r))
+            resolve4(r, r.kind === "text" && rec.fields.reply_id ? "replied" : "answered", rec);
+        break;
+      case "Stop":
+        if (rec.client !== "claude" && rec.client !== "codex") break;
+        for (const r of all)
+          if (blocking(r) && notNewer(r) || r.kind === "text" && older(r))
+            resolve4(r, "superseded", rec);
+        break;
+      case "Notification":
+        if (rec.client === "claude" && rec.fields.notification === "idle_prompt") {
+          for (const r of all)
+            if (blocking(r) && notNewer(r)) resolve4(r, "superseded", rec, "idle_prompt");
+        }
+        break;
+      case "Interrupt":
+        for (const r of all) if (notNewer(r)) resolve4(r, "ended", rec);
+        break;
+      case "SessionEnd":
+        if (rec.client === "claude") {
+          for (const r of all) if (before(r)) resolve4(r, "ended", rec);
+        }
+        break;
+      case "ModIdle":
+        for (const r of all) if (blocking(r) && before(r)) resolve4(r, "superseded", rec);
+        break;
+      case "Sweep":
+        for (const r of all) if (before(r)) resolve4(r, "ended", rec);
+        break;
+      case "Drop":
+        for (const r of all) if (before(r)) resolve4(r, "dropped", rec);
+        break;
+      case "Resolve":
+        for (const r of all) if (notNewer(r)) resolve4(r, "answered", rec);
+        break;
+    }
+  }
+  for (const r of all) {
+    const won = resolved.get(r.request_id);
+    if (won) {
+      r.status = won.status;
+      r.resolved_by = won.by;
+    }
+    const floor = floors.get(r.request_id);
+    if (floor && PRECEDENCE[floor.status] > PRECEDENCE[r.status]) {
+      r.status = floor.status;
+      r.resolved_by = floor.resolved_by;
+    }
+  }
+  let generation = "";
+  let newest;
+  for (const [gen, at] of genStart) {
+    const key = [at, gen];
+    if (!newest || cmpGen(key, newest) > 0) {
+      newest = key;
+      generation = gen;
+    }
+  }
+  return { requests, generation, candidate: candidateOf(sorted), withdrawn: [...withdrawn] };
+}
+
+// apps/muster-plugin/src/ask-reply-limits.ts
+var PENDING_STALE_MS = 2 * 6e4;
+
+// apps/muster-plugin/src/answers.ts
+import { randomBytes } from "node:crypto";
+var ANSWER_REPORTS = ["queued", "accepted", "failed", "unknown", "copied"];
+var DELIVERED = ["queued", "accepted", "posted", "copied"];
+var UNDELIVERED_SQL = "('pending', 'sending', 'manual', 'failed', 'unknown')";
+var CLAIM_STALE_MS = 5 * 6e4;
+var ANSWERS_RECENT_MS = 7 * 864e5;
+var ANSWERS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS answers (
+  delivery_id TEXT PRIMARY KEY,
+  -- every answer is given from a todo (deviation 12), so its Inbox row can always show it
+  todo_id     INTEGER NOT NULL,
+  kind        TEXT NOT NULL,
+  agent       TEXT NOT NULL DEFAULT '',
+  room_id     TEXT NOT NULL DEFAULT '',
+  session_id  TEXT NOT NULL DEFAULT '',
+  client      TEXT NOT NULL DEFAULT '',
+  channel     TEXT NOT NULL,
+  -- exactly what is sent, or what the owner pastes
+  text        TEXT NOT NULL,
+  state       TEXT NOT NULL,
+  message_id  INTEGER,
+  why         TEXT NOT NULL DEFAULT '',
+  -- 1: delivering it finishes its todo (allow, approve, reject)
+  closes      INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS answers_state ON answers (state, updated_at);
+CREATE INDEX IF NOT EXISTS answers_todo ON answers (todo_id);
+`;
+var newAnswerId = () => `a-${randomBytes(6).toString("hex")}`;
+var FIRST = {
+  queue: "pending",
+  "app-server": "pending",
+  room: "posted",
+  manual: "manual"
+};
+function follows(from, to) {
+  if (from === "pending") return true;
+  if (from === "sending") return to !== "copied";
+  if (from === "queued" || from === "accepted") return to === "failed" || to === "unknown";
+  return (from === "manual" || from === "failed" || from === "unknown") && to === "copied";
+}
+var Answers = class {
+  db;
+  now;
+  constructor(db, opts) {
+    this.db = db;
+    this.now = opts.now;
+  }
+  record(input) {
+    const id = input.delivery_id ?? newAnswerId();
+    const now = this.now();
+    this.db.prepare(
+      `INSERT INTO answers (delivery_id, todo_id, kind, agent, room_id, session_id, client, channel, text, state,
+           message_id, closes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      input.todo_id,
+      input.kind,
+      input.agent,
+      input.room_id,
+      input.session_id,
+      input.client,
+      input.channel,
+      input.text,
+      FIRST[input.channel],
+      input.message_id ?? null,
+      input.closes ? 1 : 0,
+      now,
+      now
+    );
+    return this.get(id);
+  }
+  get(id) {
+    const row = this.db.prepare("SELECT * FROM answers WHERE delivery_id = ?").get(id);
+    if (!row) throw new Error(`No answer ${id}.`);
+    return row;
+  }
+  report(id, state, why = "") {
+    if (!ANSWER_REPORTS.includes(state))
+      throw new Error(`state must be one of ${ANSWER_REPORTS.join(", ")}.`);
+    const row = this.get(id);
+    if (row.state === state) return row;
+    if (!follows(row.state, state)) throw new Error(`${id} is already ${row.state}.`);
+    this.db.prepare("UPDATE answers SET state = ?, why = ?, updated_at = ? WHERE delivery_id = ?").run(state, why, this.now(), id);
+    return this.get(id);
+  }
+  /** Takes a pending answer for one window to send: true when this call took it. */
+  claim(id) {
+    const now = this.now();
+    const { changes } = this.db.prepare(
+      `UPDATE answers SET state = 'sending', updated_at = ?
+          WHERE delivery_id = ? AND (state = 'pending' OR (state = 'sending' AND updated_at < ?))`
+    ).run(now, id, now - CLAIM_STALE_MS);
+    return Number(changes) === 1;
+  }
+  /** A claimed answer the window could not send yet (its session busy or not loaded) waits again. */
+  release(id, why) {
+    this.db.prepare(
+      "UPDATE answers SET state = 'pending', why = ?, updated_at = ? WHERE delivery_id = ? AND state = 'sending'"
+    ).run(why, this.now(), id);
+  }
+  undelivered(todoId2) {
+    return this.db.prepare(
+      `SELECT * FROM answers WHERE todo_id = ? AND state IN ${UNDELIVERED_SQL} ORDER BY created_at, rowid`
+    ).all(todoId2);
+  }
+  /**
+   * What the extension sends: Codex answers that wait for VS Code, and those a window claimed more than
+   * CLAIM_STALE_MS ago without reporting (it closed mid-send; claim takes them again).
+   */
+  pending() {
+    return this.db.prepare(
+      `SELECT * FROM answers WHERE channel = 'app-server'
+            AND (state = 'pending' OR (state = 'sending' AND updated_at < ?))
+          ORDER BY created_at, rowid`
+    ).all(this.now() - CLAIM_STALE_MS);
+  }
+  /**
+   * For the Inbox: every answer not delivered yet, however old, then the delivered ones of the last 7 days, the
+   * newest `limit` of them. Two queries: one LIMIT over both would hide old undelivered answers.
+   */
+  recent(limit = 100) {
+    const undelivered = this.db.prepare(
+      `SELECT * FROM answers WHERE state IN ${UNDELIVERED_SQL} ORDER BY updated_at DESC, rowid DESC`
+    ).all();
+    const delivered = this.db.prepare(
+      `SELECT * FROM answers WHERE state NOT IN ${UNDELIVERED_SQL} AND updated_at >= ?
+          ORDER BY updated_at DESC, rowid DESC LIMIT ?`
+    ).all(this.now() - ANSWERS_RECENT_MS, limit);
+    return [...undelivered, ...delivered];
+  }
+  /** Whether any answer of the todo finished it (closes), whichever answer that was. */
+  closesTodo(todoId2) {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM answers WHERE todo_id = ? AND closes = 1 LIMIT 1").get(todoId2)
+    );
+  }
+  isDelivered(state) {
+    return DELIVERED.includes(state);
+  }
+};
+
+// apps/muster-plugin/src/todos.ts
+var PRIORITIES = ["now", "today", "week", "info"];
+var FLOOD_LIMIT = 50;
+var FLOOD_WINDOW_MS = 36e5;
+var TODO_SIGNALS_SHOWN = 20;
+var BLOCKED_KEY = "blocked:";
+var ASK_KEY = "ask:";
+var ROOM_ASK_KEY = "room:";
+var roomAskKey = (roomId2, messageId) => `${ROOM_ASK_KEY}${roomId2}:#${messageId}`;
+var ROOM_ASK_TEXT_MAX = 2e3;
+var askTodoTitle = (agent) => `@${agent}: session ask`;
+var ASK_KEY_SQL = "(key >= 'ask:' AND key < 'ask;')";
+function privateRefusal(ref) {
+  return `${ref} is private to HUMAN; agents can neither see nor change it.`;
+}
+var DONE_RECENT_MS = 7 * 864e5;
+var TODOS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS signals (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  source     TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  key        TEXT NOT NULL DEFAULT '',
+  priority   TEXT NOT NULL DEFAULT '',
+  room_id    TEXT NOT NULL DEFAULT '',
+  message_id INTEGER,
+  ledger_id  INTEGER,
+  payload    TEXT NOT NULL DEFAULT '{}',
+  resolves   INTEGER NOT NULL DEFAULT 0,
+  repeats    INTEGER NOT NULL DEFAULT 1,
+  todo_id    INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS signals_key_time ON signals (key, created_at);
+CREATE INDEX IF NOT EXISTS signals_todo ON signals (todo_id);
+CREATE TABLE IF NOT EXISTS todos (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  title        TEXT NOT NULL,
+  priority     TEXT NOT NULL DEFAULT 'today',
+  findings     TEXT NOT NULL DEFAULT '',
+  action       TEXT NOT NULL DEFAULT '',
+  status       TEXT NOT NULL DEFAULT 'open',
+  snooze_until INTEGER,
+  delegate     TEXT NOT NULL DEFAULT '',
+  room_id      TEXT NOT NULL DEFAULT '',
+  agent_id     TEXT NOT NULL DEFAULT '',
+  closed_by    TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS todos_status ON todos (status);
+CREATE TABLE IF NOT EXISTS inbox_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- What the owner allowed from the Inbox (grants.ts). A one-shot grant allows one call of a session, matched by
+-- tool_name and input_hash in a PreToolUse hook, and touches no file. An --always grant is a rule written into a
+-- project's .claude/settings.local.json; preexisting: the rule was already there, so removing the grant leaves it.
+CREATE TABLE IF NOT EXISTS grants (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_dir TEXT NOT NULL DEFAULT '',
+  rule        TEXT NOT NULL DEFAULT '',
+  todo_id     INTEGER,
+  session_id  TEXT NOT NULL DEFAULT '',
+  one_shot    INTEGER NOT NULL DEFAULT 1,
+  tool_name   TEXT NOT NULL DEFAULT '',
+  input_hash  TEXT NOT NULL DEFAULT '',
+  call        TEXT NOT NULL DEFAULT '',
+  preexisting INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL,
+  used_at     INTEGER,
+  removed_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS grants_active ON grants (session_id, removed_at);
+-- Session asks (asks.ts; docs/plans/2026-11-10-session-asks-design.md). Private: the question, its options, the
+-- agent's last words and the owner's replies live only in session_asks.body, ask_sessions.candidate_body and
+-- ask_replies.text, never in a signal or todo field. One row per thing waiting in a session (a request); kind is
+-- question, permission or text; status is live, answered, superseded, ended, replied or dropped.
+CREATE TABLE IF NOT EXISTS session_asks (
+  session_id     TEXT NOT NULL,
+  request_id     TEXT NOT NULL,
+  client         TEXT NOT NULL DEFAULT '',
+  kind           TEXT NOT NULL,
+  generation     TEXT NOT NULL DEFAULT '',
+  sub_agent_id   TEXT NOT NULL DEFAULT '',
+  sub_agent_type TEXT NOT NULL DEFAULT '',
+  room_id        TEXT NOT NULL DEFAULT '',
+  agent          TEXT NOT NULL DEFAULT '',
+  body           TEXT NOT NULL DEFAULT '{}',
+  status         TEXT NOT NULL DEFAULT 'live',
+  resolved_by    TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  todo_id        INTEGER,
+  PRIMARY KEY (session_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS session_asks_status ON session_asks (status, session_id);
+-- One row per session with asks: the ask epoch (bumped by every filing; the marker holds it), the current
+-- generation, and the text candidate of its last Stop (hash = sha1(generation + text); body is private).
+CREATE TABLE IF NOT EXISTS ask_sessions (
+  session_id           TEXT PRIMARY KEY,
+  client               TEXT NOT NULL DEFAULT '',
+  agent                TEXT NOT NULL DEFAULT '',
+  room_id              TEXT NOT NULL DEFAULT '',
+  epoch                INTEGER NOT NULL DEFAULT 0,
+  generation           TEXT NOT NULL DEFAULT '',
+  candidate_hash       TEXT NOT NULL DEFAULT '',
+  candidate_body       TEXT NOT NULL DEFAULT '{}',
+  candidate_at         INTEGER,
+  candidate_confidence TEXT NOT NULL DEFAULT ''
+);
+-- The capture records already applied (replays change nothing), each with its record while ingest may still need
+-- it (ask-reduce.ts computes a session's requests from them, so a resolve that came before its filing still
+-- applies). A record is blanked once its session is quiet for 10 minutes; the row goes after a day.
+CREATE TABLE IF NOT EXISTS ask_events (
+  event_id   TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL DEFAULT '',
+  request_id TEXT NOT NULL DEFAULT '',
+  kind       TEXT NOT NULL DEFAULT '',
+  at         INTEGER NOT NULL,
+  record     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ask_events_at ON ask_events (at);
+CREATE INDEX IF NOT EXISTS ask_events_request ON ask_events (session_id, request_id);
+-- The session-ask lock (ask-ingest.ts withAsksLock): one row, the ingester or round that holds it, its pid and when
+-- it last showed life. Taken and released in transactions, so two processes that both find a holder dead cannot both
+-- take it over, and only the owner releases it.
+CREATE TABLE IF NOT EXISTS ask_lock (
+  id    INTEGER PRIMARY KEY CHECK (id = 1),
+  owner TEXT NOT NULL DEFAULT '',
+  pid   INTEGER NOT NULL DEFAULT 0,
+  at    INTEGER NOT NULL DEFAULT 0
+);
+-- The owner's replies into sessions, with their delivery state; private, and kept after the todo closes.
+CREATE TABLE IF NOT EXISTS ask_replies (
+  delivery_id TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  request_id  TEXT NOT NULL DEFAULT '',
+  generation  TEXT NOT NULL DEFAULT '',
+  text        TEXT NOT NULL,
+  channel     TEXT NOT NULL DEFAULT '',
+  state       TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ask_replies_session ON ask_replies (session_id, updated_at);
+-- One unfinished reply per ask: the database's own reservation, so two windows never both send one (pending until the
+-- extension reports the send; queued or accepted until ingest confirms it or the session moves on).
+CREATE UNIQUE INDEX IF NOT EXISTS ask_replies_open ON ask_replies (session_id, request_id)
+  WHERE state IN ('pending', 'queued', 'accepted');
+`;
+function ensureTodosSchema(db, seed) {
+  const exists = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals'").get();
+  if (exists()) {
+    db.exec(TODOS_SCHEMA);
+  } else {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!exists()) {
+        db.exec(TODOS_SCHEMA);
+        seed();
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+  db.exec(ANSWERS_SCHEMA);
+  for (const sql of TODOS_MIGRATIONS) {
+    try {
+      db.exec(sql);
+    } catch (err) {
+      if (!/duplicate column/i.test(err.message)) throw err;
+    }
+  }
+}
+var TODOS_MIGRATIONS = [
+  "ALTER TABLE grants ADD COLUMN tool_name TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE grants ADD COLUMN input_hash TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE grants ADD COLUMN call TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE ask_events ADD COLUMN record TEXT NOT NULL DEFAULT ''"
+];
+var RESERVED = [
+  // the Inbox's Allow grants the call a blocked: payload names
+  { prefix: BLOCKED_KEY, owner: "the blocked-call hook" },
+  // an owner's reply goes into the session an ask: signal names
+  { prefix: ASK_KEY, owner: "the session-ask capture" },
+  // a room message that names @HUMAN; its todo answers the agent that wrote it
+  { prefix: ROOM_ASK_KEY, owner: "a room message that mentions @HUMAN" }
+];
+function refuseReserved(input) {
+  for (const { prefix, owner } of RESERVED) {
+    const reserved = (v) => (v ?? "").trim().toLowerCase().startsWith(prefix);
+    if (reserved(input.source) || reserved(input.key))
+      throw new Error(
+        `Sources and keys that start with "${prefix}" belong to ${owner}; use another source or key.`
+      );
+  }
+}
+function ledgerKey(item) {
+  return `ledger:${item.room_id}:L${item.id}`;
+}
+function roomAskSignal(input) {
+  const text = input.content.trim();
+  const line = (text.split("\n")[0] ?? "").replace(/^\s*human:/i, " ").replace(/(^|\s)@human\b[:,]?/gi, " ").replace(/\s+/g, " ").trim();
+  const short = line.length > 70 ? `${line.slice(0, 69)}\u2026` : line;
+  return {
+    source: `agent:${input.agent}`,
+    key: roomAskKey(input.room_id, input.message_id),
+    room_id: input.room_id,
+    message_id: input.message_id,
+    text: text.length > ROOM_ASK_TEXT_MAX ? `${text.slice(0, ROOM_ASK_TEXT_MAX - 1)}\u2026` : text,
+    priority: "today",
+    todo: { title: `@${input.agent}: ${short || "asks HUMAN"}`, priority: "today" }
+  };
+}
+function ledgerSource(item) {
+  const owner = item.owner.trim();
+  return owner && owner.toUpperCase() !== "HUMAN" ? `agent:${owner}` : "ledger";
+}
+function ledgerAsk(item) {
+  return {
+    source: ledgerSource(item),
+    key: ledgerKey(item),
+    room_id: item.room_id,
+    ledger_id: item.id,
+    text: `${item.kind}: ${item.title}`,
+    priority: item.kind === "approval" || item.kind === "decision" ? "now" : "today"
+  };
+}
+function ledgerResolve(item) {
+  return {
+    ...ledgerAsk(item),
+    text: `L${item.id} ${item.status}`,
+    priority: "",
+    resolves: 1
+  };
+}
+function oneOf(field2, value, allowed) {
+  if (!allowed.includes(value))
+    throw new Error(`${field2} must be one of ${allowed.join(", ")}.`);
+  return value;
+}
+function payloadText(payload) {
+  if (payload === void 0) return "{}";
+  if (typeof payload !== "string") return JSON.stringify(payload);
+  try {
+    JSON.parse(payload);
+  } catch {
+    throw new Error("Payload must be JSON.");
+  }
+  return payload;
+}
+function askingAgent(source) {
+  const [, agent = ""] = /^(?:agent|blocked):(.+)$/.exec(source) ?? [];
+  return agent.startsWith("session:") ? "" : agent;
+}
+var Todos = class {
+  db;
+  now;
+  constructor(db, opts) {
+    this.db = db;
+    this.now = opts.now;
+  }
+  /**
+   * Stores a signal: folds a flood, groups it with its key's todo, and lets a resolving signal close it and retire
+   * the waiting signals of its key. A folded arrival stores no row: it returns the existing row it was counted in.
+   */
+  add(input, at) {
+    const source = input.source.trim();
+    const text = input.text.trim();
+    if (!source) throw new Error("A signal needs a source.");
+    if (!text) throw new Error("A signal needs a text.");
+    const priority = input.priority ? oneOf("Priority", input.priority, PRIORITIES) : "";
+    const key = (input.key ?? "").trim();
+    const resolves = input.resolves ? 1 : 0;
+    if (resolves && !key) throw new Error("A resolving signal needs a key.");
+    if (input.todo && !key) throw new Error("A signal that opens a todo needs a key.");
+    const opens = input.todo && !resolves ? input.todo : void 0;
+    const opensTitle = opens?.title.trim();
+    if (opens && !opensTitle) throw new Error("A new todo needs a title.");
+    const opensPriority = opens ? oneOf("Priority", opens.priority, PRIORITIES) : void 0;
+    const payload = payloadText(input.payload);
+    const now = at ?? this.now();
+    if (key && !resolves && !key.startsWith(ASK_KEY)) {
+      const flood = this.db.prepare(
+        `SELECT COUNT(*) AS n, MAX(s.id) AS newest FROM signals s LEFT JOIN todos t ON t.id = s.todo_id
+            WHERE s.key = ? AND s.created_at > ? AND s.resolves = 0
+              AND (s.todo_id IS NULL OR t.status != 'done')`
+      ).get(key, now - FLOOD_WINDOW_MS);
+      if (flood.n >= FLOOD_LIMIT && flood.newest !== null) {
+        this.db.prepare("UPDATE signals SET repeats = repeats + 1 WHERE id = ?").run(flood.newest);
+        const folded = this.signalRow(flood.newest);
+        if (folded.todo_id !== null) this.touch(folded.todo_id, now);
+        return folded;
+      }
+    }
+    const grouped = key ? this.db.prepare(
+      `SELECT t.id FROM signals s JOIN todos t ON t.id = s.todo_id
+              WHERE s.key = ? AND t.status != 'done'
+              ORDER BY s.id DESC LIMIT 1`
+    ).get(key) : void 0;
+    let todoId2 = grouped?.id ?? null;
+    if (todoId2 === null && opens) {
+      const { lastInsertRowid: lastInsertRowid2 } = this.db.prepare(
+        `INSERT INTO todos (title, priority, room_id, agent_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+      ).run(opensTitle, opensPriority, input.room_id ?? "", askingAgent(source), now, now);
+      todoId2 = Number(lastInsertRowid2);
+    }
+    if (resolves)
+      this.db.prepare(
+        "UPDATE signals SET resolves = 1 WHERE key = ? AND todo_id IS NULL AND resolves = 0"
+      ).run(key);
+    const { lastInsertRowid } = this.db.prepare(
+      `INSERT INTO signals
+           (source, text, key, priority, room_id, message_id, ledger_id, payload, resolves, todo_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      source,
+      text,
+      key,
+      priority,
+      input.room_id ?? "",
+      input.message_id ?? null,
+      input.ledger_id ?? null,
+      payload,
+      resolves,
+      todoId2,
+      now
+    );
+    if (todoId2 !== null) {
+      if (resolves && this.allResolved(todoId2) && !this.answerHeld(todoId2))
+        this.closeRow(todoId2, "source", now);
+      else this.touch(todoId2, now);
+    }
+    return this.signalRow(Number(lastInsertRowid));
+  }
+  /**
+   * The signal a ledger change makes, if any: one when an item starts waiting for HUMAN (on insert, or from any
+   * other status), and a resolving one when an item that once waited is done or dropped, from whatever status,
+   * which closes its todo or retires its untriaged signal. An item that never waited has no signal to resolve.
+   */
+  ledgerChanged(before, after) {
+    if (after.status === "waiting" && before?.status !== "waiting")
+      return this.add(ledgerAsk(after));
+    const finished = (status) => status === "done" || status === "dropped";
+    if (!before || finished(before.status) || !finished(after.status)) return void 0;
+    const key = ledgerKey(after);
+    if (!this.db.prepare("SELECT 1 FROM signals WHERE key = ? LIMIT 1").get(key)) return void 0;
+    return this.add(ledgerResolve(after));
+  }
+  /**
+   * Heals what a process running an older Muster changed in the ledger without signals: (a) an item that waits in
+   * an open room, changed since its key's newest signal, which is not live, gets the ask ledgerChanged would add;
+   * (b) an item that is done or dropped while its key's newest signal is still live gets the resolving signal,
+   * which closes its todo by the usual rule. Live: not resolving, and waiting for triage or in a todo that is not
+   * done. A todo the owner closed while its item waits stays closed until the item changes again. Idempotent, and
+   * a no-op after ledgerChanged; one query per side, so the Inbox can run it on every read.
+   */
+  ledgerReconcile() {
+    const asks = this.db.prepare(
+      `SELECT l.* FROM ledger l JOIN rooms r ON r.id = l.room_id
+          WHERE l.status = 'waiting' AND r.status = 'open'
+            AND NOT EXISTS (
+              SELECT 1 FROM signals s LEFT JOIN todos t ON t.id = s.todo_id
+               WHERE s.id = (SELECT MAX(id) FROM signals WHERE key = 'ledger:' || l.room_id || ':L' || l.id)
+                 AND (s.created_at >= l.updated_at
+                      OR (s.resolves = 0 AND (s.todo_id IS NULL OR t.status != 'done'))))
+          ORDER BY l.updated_at, l.id`
+    ).all();
+    for (const item of asks) this.add(ledgerAsk(item));
+    const finished = this.db.prepare(
+      `SELECT DISTINCT l.* FROM signals s
+           JOIN ledger l ON l.room_id = s.room_id AND l.id = s.ledger_id
+           LEFT JOIN todos t ON t.id = s.todo_id
+          WHERE s.key >= 'ledger:' AND s.key < 'ledger;' AND s.resolves = 0
+            AND (s.todo_id IS NULL OR t.status != 'done')
+            AND l.status IN ('done', 'dropped')
+            AND s.key = 'ledger:' || l.room_id || ':L' || l.id
+            AND s.id = (SELECT MAX(id) FROM signals WHERE key = s.key)
+          ORDER BY l.updated_at, l.id`
+    ).all();
+    for (const item of finished) this.add(ledgerResolve(item));
+  }
+  /**
+   * Heals the todos an older Muster left open although their blocked calls were superseded (allResolved): an open,
+   * delegated or snoozed todo with a live blocked call, unchanged since the last resolving signal of its other
+   * causes, closes as source. A todo changed after that signal (reopened by the owner, snoozed, noted, or joined
+   * by a newer signal) is left as it is, so an undo holds. Idempotent, and one query finds the candidates, so the Inbox runs it on every read.
+   * A todo with a live session ask stays open (allResolved), and a session ask's end supersedes nothing.
+   */
+  closeSuperseded() {
+    const candidates = this.db.prepare(
+      `SELECT t.id FROM todos t
+          WHERE t.status != 'done'
+            AND t.updated_at <= (
+              SELECT created_at FROM signals
+               WHERE todo_id = t.id AND key != '' AND substr(key, 1, ${BLOCKED_KEY.length}) != ?1
+                 AND NOT ${ASK_KEY_SQL} AND resolves = 1
+               ORDER BY id DESC LIMIT 1)
+            AND EXISTS (
+              SELECT 1 FROM signals s
+               WHERE s.todo_id = t.id AND substr(s.key, 1, ${BLOCKED_KEY.length}) = ?1 AND s.resolves = 0)
+          ORDER BY t.id`
+    ).all(BLOCKED_KEY);
+    const now = this.now();
+    for (const { id } of candidates) if (this.allResolved(id)) this.closeRow(id, "source", now);
+  }
+  /** The first-time backfill: a signal for each item that waits now, dated by its last change. */
+  ledgerBackfill(waiting) {
+    for (const item of waiting) this.add(ledgerAsk(item), item.updated_at);
+  }
+  /**
+   * What the Inbox shows, read at one moment: the todos (as list, which reopens ended snoozes) and the signals
+   * waiting for triage, the newest `limit` of them (oldest first), with how many wait in all.
+   */
+  snapshot({
+    all = false,
+    limit
+  } = {}) {
+    const todos = this.list({ all });
+    const waiting = "todo_id IS NULL AND resolves = 0";
+    const untriaged = this.db.prepare(
+      `SELECT * FROM (SELECT * FROM signals WHERE ${waiting} ORDER BY created_at DESC, id DESC LIMIT ?)
+          ORDER BY created_at, id`
+    ).all(limit ?? -1);
+    const { n: n2 } = this.db.prepare(`SELECT COUNT(*) AS n FROM signals WHERE ${waiting}`).get();
+    return { todos, untriaged, untriaged_total: n2 };
+  }
+  /** A value the Inbox keeps between processes (inbox_meta), such as when the tick last woke triage. */
+  meta(key) {
+    const row = this.db.prepare("SELECT value FROM inbox_meta WHERE key = ?").get(key);
+    return row?.value;
+  }
+  setMeta(key, value) {
+    this.db.prepare(
+      "INSERT INTO inbox_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+    ).run(key, value);
+  }
+  /**
+   * Every ledger item a todo's signals came from, each once with its current status, by room and id; not limited
+   * to the signals a listing shows.
+   */
+  ledgerAsks(todoId2) {
+    this.todoRow(todoId2);
+    return this.db.prepare(
+      `SELECT DISTINCT s.room_id, s.ledger_id, l.status
+           FROM signals s JOIN ledger l ON l.room_id = s.room_id AND l.id = s.ledger_id
+          WHERE s.todo_id = ? AND s.ledger_id IS NOT NULL
+          ORDER BY s.room_id, s.ledger_id`
+    ).all(todoId2);
+  }
+  /**
+   * Every distinct source of a todo's signals that did not come from the ledger, not only the ones a listing
+   * shows.
+   */
+  plainSources(todoId2) {
+    this.todoRow(todoId2);
+    return this.db.prepare(
+      `SELECT DISTINCT source FROM signals
+            WHERE todo_id = ? AND ledger_id IS NULL AND key NOT LIKE 'ledger:%'
+            ORDER BY source`
+    ).all(todoId2).map((r) => r.source);
+  }
+  /**
+   * Whether a todo is private: any of its signals, listed or not, is a session ask (key ask:…). A private todo is
+   * the owner's alone, whatever else the owner merged into it: no agent tool shows or changes it.
+   */
+  isPrivate(todoId2) {
+    this.todoRow(todoId2);
+    return Boolean(
+      this.db.prepare(`SELECT 1 FROM signals WHERE todo_id = ? AND ${ASK_KEY_SQL} LIMIT 1`).get(todoId2)
+    );
+  }
+  /** The todos that hold a session ask (isPrivate), as one set. */
+  privateIds() {
+    const rows = this.db.prepare(`SELECT DISTINCT todo_id FROM signals WHERE ${ASK_KEY_SQL} AND todo_id IS NOT NULL`).all();
+    return new Set(rows.map((r) => r.todo_id));
+  }
+  /**
+   * What the triage agent may see (inbox_pending): the todos that are not done and not private, and the signals
+   * waiting for triage that are not session asks, oldest first.
+   */
+  triageSnapshot() {
+    const hidden = this.privateIds();
+    return {
+      todos: this.list().filter((t) => !hidden.has(t.id)),
+      untriaged: this.untriaged().filter((x) => !x.key.startsWith(ASK_KEY))
+    };
+  }
+  /** How many signals wait for the triage agent: those triageSnapshot shows. */
+  triageCount() {
+    const { n: n2 } = this.db.prepare(
+      `SELECT COUNT(*) AS n FROM signals WHERE todo_id IS NULL AND resolves = 0 AND NOT ${ASK_KEY_SQL}`
+    ).get();
+    return n2;
+  }
+  /**
+   * Throws privateRefusal for the first private todo among `todoIds`, else for the first of `signalIds` that is a
+   * session ask or belongs to a private todo; an agent tool calls it before it changes anything.
+   */
+  refusePrivate(todoIds, signalIds = []) {
+    for (const id of todoIds)
+      if (id !== void 0 && this.isPrivate(id)) throw new Error(privateRefusal(`T${id}`));
+    for (const id of signalIds) {
+      const signal = this.db.prepare("SELECT key, todo_id FROM signals WHERE id = ?").get(id);
+      if (!signal) continue;
+      if (signal.key.startsWith(ASK_KEY) || signal.todo_id !== null && this.isPrivate(signal.todo_id))
+        throw new Error(privateRefusal(`S${id}`));
+    }
+  }
+  /**
+   * Who a Reply in a room answers for a private todo: the newest of its signals that is not a session ask and names
+   * an agent in a room (a room ask the owner merged in), or undefined when there is none. A session ask is answered
+   * only in its session, never in a room.
+   */
+  roomAsker(todoId2) {
+    this.todoRow(todoId2);
+    const rows = this.db.prepare(
+      `SELECT source, room_id FROM signals
+          WHERE todo_id = ? AND room_id != '' AND NOT ${ASK_KEY_SQL}
+          ORDER BY created_at DESC, id DESC`
+    ).all(todoId2);
+    for (const row of rows) {
+      const agent = askingAgent(row.source);
+      if (agent) return { agent_id: agent, room_id: row.room_id };
+    }
+    return void 0;
+  }
+  /** The ledger items a key's signals came from, each once. */
+  keyLedgerAsks(key) {
+    return this.db.prepare(
+      `SELECT DISTINCT room_id, ledger_id FROM signals
+          WHERE key = ? AND ledger_id IS NOT NULL ORDER BY room_id, ledger_id`
+    ).all(key);
+  }
+  /**
+   * The newest live signal of a key: not resolving or retired, and waiting for triage or in a todo that is not
+   * done. The rows add() folds a flood into and groups by.
+   */
+  newestLiveOfKey(key) {
+    if (!key) return void 0;
+    return this.db.prepare(
+      `SELECT s.* FROM signals s LEFT JOIN todos t ON t.id = s.todo_id
+          WHERE s.key = ? AND s.resolves = 0 AND (s.todo_id IS NULL OR t.status != 'done')
+          ORDER BY s.id DESC LIMIT 1`
+    ).get(key);
+  }
+  /** Every blocked-call signal of a todo (blocked-hook.ts), oldest first; not limited to the ones a listing shows. */
+  blockedSignals(todoId2) {
+    this.todoRow(todoId2);
+    return this.db.prepare(
+      "SELECT * FROM signals WHERE todo_id = ? AND source LIKE 'blocked:%' ORDER BY created_at, id"
+    ).all(todoId2);
+  }
+  /** The signals waiting for triage, oldest first. */
+  untriaged() {
+    return this.db.prepare(
+      "SELECT * FROM signals WHERE todo_id IS NULL AND resolves = 0 ORDER BY created_at, id"
+    ).all();
+  }
+  /**
+   * Open, delegated and snoozed todos, most urgent first; with `all`, also the todos done in the last
+   * DONE_RECENT_MS, after them. A snoozed todo whose time has come is opened again, in place.
+   */
+  list({ all = false } = {}) {
+    const now = this.now();
+    this.db.prepare(
+      `UPDATE todos SET status = 'open', snooze_until = NULL, updated_at = ?
+          WHERE status = 'snoozed' AND snooze_until <= ?`
+    ).run(now, now);
+    const rows = this.db.prepare(
+      `SELECT * FROM todos WHERE status != 'done' OR (? AND updated_at >= ?)
+          ORDER BY status = 'done',
+                   CASE priority WHEN 'now' THEN 0 WHEN 'today' THEN 1 WHEN 'week' THEN 2 ELSE 3 END,
+                   updated_at DESC, id DESC`
+    ).all(all ? 1 : 0, now - DONE_RECENT_MS);
+    return this.views(rows);
+  }
+  /** The triage writer: creates a todo (no id) or updates one, and links the given signals to it. */
+  upsert(change) {
+    const priority = change.priority === void 0 ? void 0 : oneOf("Priority", change.priority, PRIORITIES);
+    const todo = change.id === void 0 ? void 0 : this.openTodo(change.id);
+    const title = change.title?.trim();
+    if (!todo && !title) throw new Error("A new todo needs a title.");
+    if (todo && change.title !== void 0 && !title) throw new Error("A todo needs a title.");
+    const signalIds = change.signal_ids ?? [];
+    const signals2 = this.linkable(todo?.id, signalIds);
+    const now = this.now();
+    let id;
+    if (!todo) {
+      const first = signals2[0];
+      const { lastInsertRowid } = this.db.prepare(
+        `INSERT INTO todos (title, priority, findings, action, room_id, agent_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        title ?? "",
+        priority ?? (first?.priority || "today"),
+        change.findings ?? "",
+        change.action ?? "",
+        first?.room_id ?? "",
+        first ? askingAgent(first.source) : "",
+        now,
+        now
+      );
+      id = Number(lastInsertRowid);
+      this.attach(id, signalIds);
+      const keys = [...new Set(signals2.map((x) => x.key).filter(Boolean))];
+      if (keys.length)
+        this.db.prepare(
+          `UPDATE signals SET todo_id = ?
+              WHERE todo_id IS NULL AND resolves = 0 AND key IN (SELECT value FROM json_each(?))`
+        ).run(id, JSON.stringify(keys));
+    } else {
+      this.db.prepare(
+        "UPDATE todos SET title = ?, priority = ?, findings = ?, action = ?, updated_at = ? WHERE id = ?"
+      ).run(
+        title ?? todo.title,
+        priority ?? todo.priority,
+        change.findings ?? todo.findings,
+        change.action ?? todo.action,
+        now,
+        todo.id
+      );
+      id = todo.id;
+      this.attach(id, signalIds);
+    }
+    return this.get(id);
+  }
+  /** Links signals that belong to no todo yet to a todo that is not done. */
+  link(todoId2, signalIds) {
+    this.openTodo(todoId2);
+    this.linkable(todoId2, signalIds);
+    this.attach(todoId2, signalIds);
+    this.touch(todoId2, this.now());
+    return this.get(todoId2);
+  }
+  /** Moves every signal of `fromId` to `intoId` and closes `fromId` as merged. */
+  merge(fromId, intoId) {
+    if (fromId === intoId) throw new Error(`T${fromId} cannot be merged into itself.`);
+    this.openTodo(fromId);
+    this.openTodo(intoId);
+    const now = this.now();
+    this.db.prepare("UPDATE signals SET todo_id = ? WHERE todo_id = ?").run(intoId, fromId);
+    this.db.prepare("UPDATE session_asks SET todo_id = ? WHERE todo_id = ?").run(intoId, fromId);
+    this.spendAnswers(fromId);
+    this.db.prepare("UPDATE answers SET todo_id = ? WHERE todo_id = ?").run(intoId, fromId);
+    this.closeRow(fromId, "merged", now);
+    this.touch(intoId, now);
+    return this.get(intoId);
+  }
+  /**
+   * Hides a todo until `until` (ms, truncated to an integer); list opens it again then. A time in the past is
+   * allowed: the todo opens again at the next listing.
+   */
+  snooze(id, until) {
+    this.openTodo(id);
+    if (!Number.isFinite(until)) throw new Error("A snooze needs a time.");
+    this.db.prepare("UPDATE todos SET status = 'snoozed', snooze_until = ?, updated_at = ? WHERE id = ?").run(Math.trunc(until), this.now(), id);
+    return this.get(id);
+  }
+  /** Closes a todo; `by` says who: human, source, merged, or the delegated agent. */
+  close(id, by) {
+    this.openTodo(id);
+    if (!by.trim()) throw new Error("Closing needs who closed it.");
+    this.closeRow(id, by.trim(), this.now());
+    return this.get(id);
+  }
+  /** Says who closed a todo that is done (the owner's close, after the drop of its session asks closed it). */
+  closedBy(id, by) {
+    if (this.todoRow(id).status !== "done") throw new Error(`T${id} is not done.`);
+    this.db.prepare("UPDATE todos SET closed_by = ? WHERE id = ?").run(by, id);
+    return this.get(id);
+  }
+  /**
+   * Opens a done todo again (the Inbox's undo of a close): status open, closed_by cleared. A merged todo is refused:
+   * its signals moved into the todo it was merged into.
+   */
+  reopen(id) {
+    const row = this.todoRow(id);
+    if (row.status !== "done") throw new Error(`T${id} is not done.`);
+    if (row.closed_by === "merged")
+      throw new Error(`T${id} was merged into another todo; its signals are there.`);
+    this.db.prepare(
+      "UPDATE todos SET status = 'open', closed_by = '', snooze_until = NULL, updated_at = ? WHERE id = ?"
+    ).run(this.now(), id);
+    this.spendAnswers(id);
+    return this.get(id);
+  }
+  /**
+   * Its delivered answers no longer close the todo (RoomStore.settle reads `closes`); an undelivered one still
+   * does once it arrives.
+   */
+  spendAnswers(todoId2) {
+    this.db.prepare(
+      `UPDATE answers SET closes = 0 WHERE todo_id = ? AND closes = 1 AND state NOT IN ${UNDELIVERED_SQL}`
+    ).run(todoId2);
+  }
+  /** Hands a todo to an agent; it closes when that agent finishes. */
+  delegate(id, agent) {
+    this.openTodo(id);
+    if (!agent.trim()) throw new Error("Delegating needs an agent.");
+    this.db.prepare(
+      "UPDATE todos SET status = 'delegated', delegate = ?, snooze_until = NULL, updated_at = ? WHERE id = ?"
+    ).run(agent.trim(), this.now(), id);
+    return this.get(id);
+  }
+  /** Adds a line to a todo's findings, such as what a run printed. */
+  note(id, text) {
+    const todo = this.openTodo(id);
+    const line = text.trim();
+    if (!line) throw new Error("A note needs a text.");
+    this.db.prepare("UPDATE todos SET findings = ?, updated_at = ? WHERE id = ?").run([todo.findings.trimEnd(), line].filter(Boolean).join("\n"), this.now(), id);
+    return this.get(id);
+  }
+  /** Raises an open todo's priority to `priority` when that is more urgent; never lowers it. */
+  raisePriority(id, priority) {
+    const want = oneOf("Priority", priority, PRIORITIES);
+    const row = this.db.prepare("SELECT priority, status FROM todos WHERE id = ?").get(id);
+    if (!row || row.status === "done") return;
+    if (PRIORITIES.indexOf(want) >= PRIORITIES.indexOf(row.priority)) return;
+    this.db.prepare("UPDATE todos SET priority = ?, updated_at = ? WHERE id = ?").run(want, this.now(), id);
+  }
+  /** One todo with its newest signals, done or not. */
+  get(id) {
+    return this.views([this.todoRow(id)])[0];
+  }
+  // --- internals ---
+  /** The todos with their newest signals, fetched in one query. */
+  views(rows) {
+    if (!rows.length) return [];
+    const listed = this.db.prepare(
+      `SELECT * FROM (
+           SELECT id, source, text, room_id, message_id, ledger_id, payload, created_at, todo_id,
+                  ROW_NUMBER() OVER (PARTITION BY todo_id ORDER BY created_at DESC, id DESC) AS rank,
+                  COUNT(*) OVER (PARTITION BY todo_id) AS total,
+                  SUM(repeats) OVER (PARTITION BY todo_id) AS repeats_sum
+             FROM signals WHERE todo_id IN (SELECT value FROM json_each(?)))
+          WHERE rank <= ? ORDER BY created_at, id`
+    ).all(JSON.stringify(rows.map((r) => r.id)), TODO_SIGNALS_SHOWN);
+    const sessions = /* @__PURE__ */ new Map();
+    for (const { todo_id, key } of this.db.prepare(
+      `SELECT todo_id, key FROM signals
+          WHERE ${ASK_KEY_SQL} AND todo_id IN (SELECT value FROM json_each(?))
+          GROUP BY todo_id, key ORDER BY MIN(id)`
+    ).all(JSON.stringify(rows.map((r) => r.id)))) {
+      const mine = sessions.get(todo_id) ?? [];
+      mine.push(key.slice(ASK_KEY.length));
+      sessions.set(todo_id, mine);
+    }
+    const hidden = new Set(sessions.keys());
+    const byTodo = /* @__PURE__ */ new Map();
+    for (const s of listed) {
+      const mine = byTodo.get(s.todo_id);
+      if (mine) mine.push(s);
+      else byTodo.set(s.todo_id, [s]);
+    }
+    return rows.map((row) => {
+      const signals2 = byTodo.get(row.id) ?? [];
+      return {
+        ...row,
+        signals: signals2.map((s) => ({
+          id: s.id,
+          source: s.source,
+          text: s.text,
+          room_id: s.room_id,
+          message_id: s.message_id,
+          ledger_id: s.ledger_id,
+          payload: s.payload,
+          created_at: s.created_at
+        })),
+        signals_total: signals2[0]?.total ?? 0,
+        count: signals2[0]?.repeats_sum ?? 0,
+        session_ask: hidden.has(row.id),
+        ask_sessions: sessions.get(row.id) ?? [],
+        reply_to: hidden.has(row.id) ? this.roomAsker(row.id) ?? null : row.agent_id && row.room_id ? { agent_id: row.agent_id, room_id: row.room_id } : null
+      };
+    });
+  }
+  /** The signals, checked: each exists and belongs to no todo, or already to `todoId`. */
+  linkable(todoId2, signalIds) {
+    return signalIds.map((id) => {
+      const signal = this.signalRow(id);
+      if (signal.todo_id !== null && signal.todo_id !== todoId2)
+        throw new Error(`S${id} already belongs to T${signal.todo_id}; use merge.`);
+      return signal;
+    });
+  }
+  todoRow(id) {
+    const row = this.db.prepare("SELECT * FROM todos WHERE id = ?").get(id);
+    if (!row) throw new Error(`No todo T${id}.`);
+    return row;
+  }
+  /** A todo that is not done yet. */
+  openTodo(id) {
+    const row = this.todoRow(id);
+    if (row.status === "done") throw new Error(`T${id} is already done.`);
+    return row;
+  }
+  signalRow(id) {
+    const row = this.db.prepare("SELECT * FROM signals WHERE id = ?").get(id);
+    if (!row) throw new Error(`No signal S${id}.`);
+    return row;
+  }
+  attach(todoId2, signalIds) {
+    const stmt = this.db.prepare("UPDATE signals SET todo_id = ? WHERE id = ?");
+    for (const id of signalIds) stmt.run(todoId2, id);
+  }
+  /**
+   * True when every keyed cause of a todo is over: for each non-empty key among its signals, the newest signal is
+   * a resolving one. A cause that came back after it resolved is live again. Keyless signals do not count.
+   *
+   * A blocked call (blocked-hook.ts, key blocked:<session>:<hash>) is superseded once the todo's other keyed causes
+   * are over: the agent usually raised the other cause, such as a ledger ask, because the call was blocked, and only
+   * the agent or an Allow would ever resolve the call itself. So when every live key is a blocked call, the todo
+   * has another keyed cause, and each live call's newest signal came before the last resolving signal of those
+   * other causes, the todo is over too. A call blocked after that signal is a new cause and keeps the todo open; a
+   * todo whose only causes are blocked calls closes only when each of them is resolved.
+   *
+   * A session ask (key ask:<session>) is a keyed cause like any other: live until its resolving signal. Its end
+   * supersedes no blocked call, though: the owner merged the two, the session did not raise one for the other.
+   */
+  /** An answer of the todo is not delivered yet (answers.ts). */
+  answerHeld(todoId2) {
+    return Boolean(
+      this.db.prepare(`SELECT 1 FROM answers WHERE todo_id = ? AND state IN ${UNDELIVERED_SQL} LIMIT 1`).get(todoId2)
+    );
+  }
+  allResolved(todoId2) {
+    const live = this.db.prepare(
+      `SELECT s.id, s.key FROM signals s
+          WHERE s.todo_id = ? AND s.key != '' AND s.resolves = 0
+            AND s.id = (SELECT MAX(id) FROM signals WHERE todo_id = s.todo_id AND key = s.key)`
+    ).all(todoId2);
+    if (!live.length) return true;
+    if (!live.every((s) => s.key.startsWith(BLOCKED_KEY))) return false;
+    const { last } = this.db.prepare(
+      `SELECT MAX(id) AS last FROM signals
+          WHERE todo_id = ? AND key != '' AND substr(key, 1, ${BLOCKED_KEY.length}) != ?
+            AND NOT ${ASK_KEY_SQL} AND resolves = 1`
+    ).get(todoId2, BLOCKED_KEY);
+    return last !== null && live.every((s) => s.id < last);
+  }
+  touch(todoId2, now) {
+    this.db.prepare("UPDATE todos SET updated_at = ? WHERE id = ?").run(now, todoId2);
+  }
+  closeRow(id, by, now) {
+    this.db.prepare(
+      "UPDATE todos SET status = 'done', closed_by = ?, snooze_until = NULL, updated_at = ? WHERE id = ?"
+    ).run(by, now, id);
+  }
+};
+
+// apps/muster-plugin/src/asks.ts
+var DELIVERY_STATES = ["queued", "accepted", "failed", "unknown", "copied"];
+var REPLY_CHANNELS = ["queue", "app-server", "copy"];
+var REPLY_MAX = 2e4;
+var AskMoved = class extends Error {
+  constructor(why) {
+    super(`the session moved on: ${why}`);
+    this.name = "AskMoved";
+  }
+};
+var ASKS_LIMITS = {
+  sessions: 100,
+  requests: 10,
+  question: 500,
+  detail: 500,
+  options: 10,
+  /** agent, tool, option labels, ids */
+  short: 100
+};
+function cap2(text, max) {
+  const s = typeof text === "string" ? text : "";
+  return s.length <= max ? s : `${s.slice(0, max - 1)}\u2026`;
+}
+function parseBody2(body) {
+  try {
+    const parsed = JSON.parse(body);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+var PROMOTE_AFTER_MS = 6e4;
+var RECORD_KEEP_MS = 10 * 6e4;
+var EVENT_KEEP_MS = 864e5;
+var ASK_LOCK_MAX_AGE_MS = 10 * 6e4;
+var AskLockLost = class extends Error {
+  constructor() {
+    super("the session-ask lock was taken over");
+    this.name = "AskLockLost";
+  }
+};
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+var Asks = class {
+  db;
+  now;
+  constructor(db, opts) {
+    this.db = db;
+    this.now = opts.now;
+  }
+  /**
+   * The ask projection: the sessions with a live request or a text candidate, the most recently active first, at
+   * most ASKS_LIMITS.sessions of them, every string capped.
+   */
+  list() {
+    const ids = this.db.prepare(
+      `SELECT session_id, MAX(at) AS at FROM (
+           SELECT session_id, updated_at AS at FROM session_asks WHERE status = 'live'
+           UNION ALL
+           SELECT session_id, candidate_at AS at FROM ask_sessions WHERE candidate_hash != ''
+         ) GROUP BY session_id ORDER BY at DESC, session_id DESC LIMIT ?`
+    ).all(ASKS_LIMITS.sessions);
+    return ids.map(({ session_id }) => this.view(session_id));
+  }
+  /** One session's projection entry, or null when nothing of it is live. */
+  view(sessionId) {
+    const live = this.db.prepare(
+      `SELECT * FROM session_asks WHERE session_id = ? AND status = 'live'
+          ORDER BY created_at DESC, request_id DESC`
+    ).all(sessionId);
+    const session = this.db.prepare("SELECT * FROM ask_sessions WHERE session_id = ?").get(sessionId);
+    const candidate = session && session.candidate_hash ? {
+      hash: cap2(session.candidate_hash, ASKS_LIMITS.short),
+      confidence: cap2(session.candidate_confidence, ASKS_LIMITS.short),
+      at: session.candidate_at ?? 0
+    } : null;
+    if (live.length === 0 && !candidate) return null;
+    const newest = live[0];
+    const shown2 = live.slice(0, ASKS_LIMITS.requests).reverse();
+    const reply = this.db.prepare(
+      `SELECT delivery_id, request_id, state, updated_at FROM ask_replies WHERE session_id = ?
+          ORDER BY created_at DESC, updated_at DESC LIMIT 1`
+    ).get(sessionId);
+    return {
+      session_id: cap2(sessionId, ASKS_LIMITS.short),
+      client: cap2(session?.client || newest?.client, ASKS_LIMITS.short),
+      agent: cap2(session?.agent || newest?.agent, ASKS_LIMITS.short),
+      room_id: cap2(session?.room_id || newest?.room_id, ASKS_LIMITS.short),
+      todo_id: live.find((r) => r.todo_id !== null)?.todo_id ?? null,
+      generation: cap2(session?.generation || newest?.generation, ASKS_LIMITS.short),
+      epoch: session?.epoch ?? 0,
+      requests: shown2.map((r) => {
+        const body = parseBody2(r.body);
+        return {
+          request_id: cap2(r.request_id, ASKS_LIMITS.short),
+          kind: cap2(r.kind, ASKS_LIMITS.short),
+          sub_agent: r.sub_agent_id ? {
+            id: cap2(r.sub_agent_id, ASKS_LIMITS.short),
+            type: cap2(r.sub_agent_type, ASKS_LIMITS.short)
+          } : null,
+          question: cap2(body.question, ASKS_LIMITS.question),
+          options: (Array.isArray(body.options) ? body.options : []).slice(0, ASKS_LIMITS.options).map((o) => cap2(o, ASKS_LIMITS.short)),
+          tool: cap2(body.tool, ASKS_LIMITS.short),
+          detail: cap2(body.detail, ASKS_LIMITS.detail),
+          created_at: r.created_at
+        };
+      }),
+      more: Math.max(0, live.length - ASKS_LIMITS.requests),
+      candidate,
+      reply: reply ? {
+        delivery_id: cap2(reply.delivery_id, ASKS_LIMITS.short),
+        request_id: cap2(reply.request_id, ASKS_LIMITS.short),
+        state: cap2(reply.state, ASKS_LIMITS.short),
+        updated_at: reply.updated_at
+      } : null
+    };
+  }
+  /**
+   * Applies one capture record (inside the caller's write transaction): skips a replay by its event id, drops what
+   * the settings or the lookup leave out (mode off; mode members and no membership for a session not seen before;
+   * no transcript; a Codex permission while the blocked hook owns the dialog), stores it, and brings the session's
+   * requests, signals and todo up to date with every record it has (apply).
+   */
+  ingest(record, lookup, settings, inbox, opts = {}) {
+    const id = eventId(record);
+    const sid = record.session_id;
+    if (this.db.prepare("SELECT 1 FROM ask_events WHERE event_id = ?").get(id))
+      return { status: "duplicate", filed: 0 };
+    const drop = (reason) => {
+      this.db.prepare(
+        `INSERT INTO ask_events (event_id, session_id, request_id, kind, at) VALUES (?, ?, ?, 'dropped', ?)`
+      ).run(id, sid, record.request_id, record.capture_ms);
+      return { status: "dropped", reason, filed: 0 };
+    };
+    if (settings.mode === "off") return drop("off");
+    if (record.client === "codex" && record.event === "PermissionRequest" && settings.codexPermissionOwner === "blocked")
+      return drop("codex permission owner blocked");
+    const session = this.session(sid);
+    let who2 = lookup.member;
+    if (!who2) {
+      if (session) who2 = { agent: session.agent, room_id: session.room_id };
+      else if (!lookup.transcript) return drop("no session");
+      else if (settings.mode === "all") who2 = { agent: `session:${sid.slice(0, 8)}`, room_id: "" };
+      else return drop("not a member");
+    }
+    const stored = { ...record, event_id: id, ...opts.held ? { held: true } : {} };
+    this.db.prepare(
+      "INSERT INTO ask_events (event_id, session_id, request_id, kind, at, record) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(id, sid, record.request_id, record.event, record.capture_ms, JSON.stringify(stored));
+    this.db.prepare(
+      `INSERT INTO ask_sessions (session_id, client, agent, room_id) VALUES (?, ?, ?, ?)
+         ON CONFLICT (session_id) DO UPDATE SET
+           client = CASE WHEN client = '' THEN excluded.client ELSE client END,
+           agent = CASE WHEN ? THEN excluded.agent ELSE agent END,
+           room_id = CASE WHEN ? THEN excluded.room_id ELSE room_id END`
+    ).run(
+      sid,
+      record.client,
+      who2.agent,
+      who2.room_id,
+      lookup.member ? 1 : 0,
+      lookup.member ? 1 : 0
+    );
+    return { status: "applied", filed: this.apply(sid, inbox) };
+  }
+  /**
+   * Recomputes a session's requests from its records and rows (ask-reduce.ts) and writes what changed: a new live
+   * request gets one neutral ask: signal, which opens or joins the session's private todo, and bumps the epoch; when
+   * the session's last live request ends, the resolving signal closes the todo in the same transaction. Returns how
+   * many requests it filed.
+   */
+  apply(sessionId, inbox) {
+    const session = this.session(sessionId);
+    const rows = this.db.prepare("SELECT * FROM session_asks WHERE session_id = ?").all(sessionId);
+    const records = this.records(sessionId);
+    const { requests, generation, candidate, withdrawn } = reduceSession(
+      records,
+      rows
+    );
+    for (const id of withdrawn)
+      this.db.prepare("DELETE FROM session_asks WHERE session_id = ? AND request_id = ?").run(sessionId, id);
+    const before = new Map(rows.map((r) => [r.request_id, r]));
+    const wasLive = rows.some((r) => r.status === "live");
+    const agent = session?.agent ?? `session:${sessionId.slice(0, 8)}`;
+    const roomId2 = session?.room_id ?? "";
+    const now = this.now();
+    let filed = 0;
+    for (const r of requests.values()) {
+      const row = before.get(r.request_id);
+      const body = JSON.stringify(r.body);
+      if (!row) {
+        this.db.prepare(
+          `INSERT INTO session_asks (session_id, request_id, client, kind, generation, sub_agent_id,
+               sub_agent_type, room_id, agent, body, status, resolved_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          sessionId,
+          r.request_id,
+          session?.client ?? "",
+          r.kind,
+          r.generation,
+          r.sub_agent?.id ?? "",
+          r.sub_agent?.type ?? "",
+          roomId2,
+          agent,
+          body,
+          r.status,
+          r.resolved_by,
+          r.created_at,
+          now
+        );
+        if (r.status !== "live") continue;
+        const priority = r.kind === "text" ? "today" : "now";
+        const filing = inbox.signal({
+          source: `ask:${agent}`,
+          key: `ask:${sessionId}`,
+          priority,
+          room_id: roomId2,
+          text: `session ask (${r.kind})`,
+          payload: { session_id: sessionId, request_id: r.request_id, kind: r.kind },
+          todo: { title: askTodoTitle(agent), priority }
+        });
+        this.db.prepare("UPDATE session_asks SET todo_id = ? WHERE session_id = ? AND request_id = ?").run(filing.todo_id, sessionId, r.request_id);
+        if (filing.todo_id !== null) inbox.raise(filing.todo_id, priority);
+        filed++;
+      } else if (row.status !== r.status || row.resolved_by !== r.resolved_by || row.body !== body || row.kind !== r.kind) {
+        this.db.prepare(
+          `UPDATE session_asks SET status = ?, resolved_by = ?, body = ?, kind = ?, updated_at = ?
+              WHERE session_id = ? AND request_id = ?`
+        ).run(r.status, r.resolved_by, body, r.kind, now, sessionId, r.request_id);
+      }
+    }
+    this.db.prepare(
+      `UPDATE ask_sessions SET epoch = epoch + ?, generation = CASE WHEN ? != '' THEN ? ELSE generation END
+          WHERE session_id = ?`
+    ).run(filed, generation, generation, sessionId);
+    const isLive = [...requests.values()].some((r) => r.status === "live");
+    if (candidate)
+      this.db.prepare(
+        `UPDATE ask_sessions SET
+             candidate_confidence = CASE WHEN candidate_hash = ? THEN candidate_confidence ELSE 'prefilter' END,
+             candidate_hash = ?, candidate_body = ?, candidate_at = ?
+           WHERE session_id = ?`
+      ).run(
+        candidate.hash,
+        candidate.hash,
+        JSON.stringify({
+          text: candidate.text,
+          generation: candidate.generation,
+          stop_key: candidate.stop_key
+        }),
+        candidate.at,
+        sessionId
+      );
+    else
+      this.db.prepare(
+        `UPDATE ask_sessions SET candidate_hash = '', candidate_body = '{}', candidate_at = NULL,
+             candidate_confidence = '' WHERE session_id = ?`
+      ).run(sessionId);
+    this.trackReplies(sessionId, records, now);
+    if (wasLive && !isLive)
+      inbox.signal({
+        source: `ask:${agent}`,
+        key: `ask:${sessionId}`,
+        room_id: roomId2,
+        text: "session ask over",
+        payload: { session_id: sessionId },
+        resolves: true
+      });
+    return filed;
+  }
+  /**
+   * The owner's reply into a session (`muster asks reply`), checked against the session in the caller's write
+   * transaction: the epoch the owner saw, a live text ask (the given one, else the newest), no question or dialog
+   * waiting, and no other reply to that ask unfinished (pending, queued or accepted: the reservation, enforced by the
+   * unique index ask_replies_open; a pending one older than PENDING_STALE_MS lost its sender and turns unknown).
+   * Throws AskMoved when the session moved on; stores the reply as pending with a new delivery id otherwise. The text stays in ask_replies, after the todo
+   * closes too.
+   */
+  reply(sessionId, opts) {
+    const text = opts.text.trim();
+    if (!text) throw new Error("A reply needs its text.");
+    if (text.length > REPLY_MAX)
+      throw new Error(`A reply is at most ${REPLY_MAX} characters; this one has ${text.length}.`);
+    if (!REPLY_CHANNELS.includes(opts.channel))
+      throw new Error(`channel must be one of ${REPLY_CHANNELS.join(", ")}.`);
+    const session = this.session(sessionId);
+    const live = this.db.prepare(
+      `SELECT * FROM session_asks WHERE session_id = ? AND status = 'live'
+            ORDER BY created_at DESC, request_id DESC`
+    ).all(sessionId).filter(Boolean);
+    if (!session || !live.length) throw new AskMoved("it has no live ask.");
+    if (session.epoch !== opts.epoch)
+      throw new AskMoved(`epoch ${opts.epoch} is now ${session.epoch}.`);
+    if (live.some((r) => r.kind === "question" || r.kind === "permission"))
+      throw new AskMoved("a question or a dialog waits in it; answer that at its terminal first.");
+    const request = opts.request ? live.find((r) => r.request_id === opts.request && r.kind === "text") : live.find((r) => r.kind === "text");
+    if (!request)
+      throw new AskMoved(
+        opts.request ? `${opts.request} is not live.` : "it has no live text ask."
+      );
+    const now = this.now();
+    const busy = this.db.prepare(
+      `SELECT delivery_id, state, created_at FROM ask_replies WHERE session_id = ? AND request_id = ?
+            AND state IN ('pending', 'queued', 'accepted') ORDER BY created_at DESC LIMIT 1`
+    ).get(sessionId, request.request_id);
+    if (busy?.state === "pending" && now - busy.created_at > PENDING_STALE_MS)
+      this.db.prepare("UPDATE ask_replies SET state = 'unknown', updated_at = ? WHERE delivery_id = ?").run(now, busy.delivery_id);
+    else if (busy)
+      throw new Error(
+        `a reply to this ask is on its way (${busy.delivery_id}, ${busy.state}); retry once it is unknown or failed.`
+      );
+    const id = `d-${randomBytes2(6).toString("hex")}`;
+    this.db.prepare(
+      `INSERT INTO ask_replies (delivery_id, session_id, request_id, generation, text, channel, state,
+           created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+    ).run(id, sessionId, request.request_id, request.generation, text, opts.channel, now, now);
+    return { delivery_id: id, request_id: request.request_id, generation: request.generation };
+  }
+  /**
+   * Records how a reply's send went (`muster asks delivery`): a pending reply takes any DELIVERY_STATES; a queued or
+   * accepted one may still turn unknown or failed. A confirmed reply never changes (its prompt may be ingested before
+   * the extension reports the send). Returns the reply's state after the call.
+   */
+  delivery(deliveryId, state) {
+    if (!DELIVERY_STATES.includes(state))
+      throw new Error(`state must be one of ${DELIVERY_STATES.join(", ")}.`);
+    const row = this.replyRow(deliveryId);
+    if (!row) throw new Error(`No reply ${deliveryId}.`);
+    if (row.state === "confirmed" || row.state === state) return row.state;
+    const later = (row.state === "queued" || row.state === "accepted") && (state === "unknown" || state === "failed");
+    if (row.state !== "pending" && !later)
+      throw new Error(`${deliveryId} is already ${row.state}.`);
+    const records = state === "queued" || state === "accepted" ? this.records(row.session_id) : [];
+    const next = records.some((r) => r.fields.reply_id === deliveryId) ? "confirmed" : records.some((r) => this.movedOn(r, row.created_at)) ? "unknown" : state;
+    this.db.prepare("UPDATE ask_replies SET state = ?, updated_at = ? WHERE delivery_id = ?").run(next, this.now(), deliveryId);
+    return next;
+  }
+  /** Whether a record says the session went on after a reply written at `since`: newer, not quiet, a hook's. */
+  movedOn(r, since) {
+    return r.capture_ms > since && !quiet(r) && !SYNTHETIC_EVENTS.includes(r.event);
+  }
+  /** A session's stored records, in the order apply reduces them. */
+  records(sessionId) {
+    return this.db.prepare(
+      "SELECT record FROM ask_events WHERE session_id = ? AND record != '' ORDER BY at, event_id"
+    ).all(sessionId).flatMap(({ record }) => {
+      try {
+        return [JSON.parse(record)];
+      } catch {
+        return [];
+      }
+    });
+  }
+  /**
+   * Undoes the owner's close (RoomStore.todoOwnerReopen): the requests of the todo that only a Drop ended are
+   * reduced again without it, so what the session has not answered or ended meanwhile is live again. A session whose
+   * Drop record was pruned (RECORD_KEEP_MS) stays dropped: without its records nothing says it is still waiting.
+   * Returns the sessions brought back.
+   */
+  undrop(todoId2, inbox) {
+    const sessions = this.db.prepare(
+      `SELECT DISTINCT session_id FROM session_asks
+            WHERE todo_id = ? AND status = 'dropped' AND resolved_by = 'Drop' ORDER BY session_id`
+    ).all(todoId2).map((r) => r.session_id);
+    const back = [];
+    for (const sid of sessions) {
+      const drops = this.db.prepare("SELECT event_id, record FROM ask_events WHERE session_id = ? AND kind = 'Drop'").all(sid);
+      if (!drops.length || drops.some((d) => !d.record)) continue;
+      this.db.prepare("DELETE FROM ask_events WHERE session_id = ? AND kind = 'Drop'").run(sid);
+      this.db.prepare(
+        `UPDATE session_asks SET status = 'live', resolved_by = ''
+            WHERE session_id = ? AND todo_id = ? AND status = 'dropped' AND resolved_by = 'Drop'`
+      ).run(sid, todoId2);
+      this.apply(sid, inbox);
+      back.push(sid);
+    }
+    return back;
+  }
+  /** One reply, with its private text; undefined for an unknown id. */
+  replyRow(deliveryId) {
+    return this.db.prepare("SELECT * FROM ask_replies WHERE delivery_id = ?").get(deliveryId);
+  }
+  /**
+   * Brings the session's replies up to date with its records (spikes S3, S5): a prompt that carries a reply's
+   * delivery id confirms it, from any state and whatever order the records came in; a queued or accepted reply turns
+   * unknown when the session shows anything newer than the reply (a hook event that is not quiet) without it.
+   */
+  trackReplies(sessionId, records, now) {
+    const open = this.db.prepare(
+      `SELECT delivery_id, state, created_at FROM ask_replies
+          WHERE session_id = ? AND state NOT IN ('confirmed')`
+    ).all(sessionId);
+    if (!open.length) return;
+    const confirmed = new Set(
+      records.flatMap((r) => r.fields.reply_id ? [r.fields.reply_id] : [])
+    );
+    const set = this.db.prepare(
+      "UPDATE ask_replies SET state = ?, updated_at = ? WHERE delivery_id = ?"
+    );
+    for (const r of open) {
+      if (confirmed.has(r.delivery_id)) set.run("confirmed", now, r.delivery_id);
+      else if ((r.state === "queued" || r.state === "accepted") && records.some((x) => this.movedOn(x, r.created_at)))
+        set.run("unknown", now, r.delivery_id);
+    }
+  }
+  /** Whether the todo holds requests the owner's close dropped. */
+  droppedIn(todoId2) {
+    return Boolean(
+      this.db.prepare(
+        "SELECT 1 FROM session_asks WHERE todo_id = ? AND status = 'dropped' AND resolved_by = 'Drop' LIMIT 1"
+      ).get(todoId2)
+    );
+  }
+  /** The sessions with a live request in the todo (the owner's close drops them). */
+  liveSessionsOf(todoId2) {
+    return this.db.prepare(
+      "SELECT DISTINCT session_id FROM session_asks WHERE todo_id = ? AND status = 'live' ORDER BY session_id"
+    ).all(todoId2).map((r) => r.session_id);
+  }
+  /**
+   * Muster's own record for a session (ask-reduce.ts SYNTHETIC_EVENTS: Promote, ModIdle, Sweep, Drop, Resolve),
+   * applied through the same rules as a hook's. Its event id comes from its content, so the same one twice is a
+   * no-op. Returns how many requests it filed, or null when it was not applied (a repeat, or a session ingest never
+   * saw).
+   */
+  synthetic(sessionId, event, at, inbox, more = {}) {
+    const session = this.session(sessionId);
+    if (!session) return null;
+    const record = {
+      v: 1,
+      event,
+      client: session.client || "unknown",
+      session_id: sessionId,
+      request_id: more.request_id ?? "",
+      generation: more.generation ?? "",
+      sub_agent: null,
+      capture_ms: at,
+      transcript_path: "",
+      fields: more.fields ?? {}
+    };
+    const id = eventId(record);
+    if (this.db.prepare("SELECT 1 FROM ask_events WHERE event_id = ?").get(id)) return null;
+    this.db.prepare(
+      "INSERT INTO ask_events (event_id, session_id, request_id, kind, at, record) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(
+      id,
+      sessionId,
+      record.request_id,
+      event,
+      at,
+      JSON.stringify({ ...record, event_id: id })
+    );
+    return this.apply(sessionId, inbox);
+  }
+  /**
+   * Files each session's text candidate as a live `text` request (`today`) when it has waited PROMOTE_AFTER_MS,
+   * was not filed before, and `status` says the session is really idle (design, "Idle"; the CLI's status is
+   * ask-round.ts cliAskStatus). "No event after it" holds already: any such record clears the candidate. Returns
+   * the sessions it filed for.
+   */
+  promote(now, status, inbox) {
+    const due = this.db.prepare(
+      `SELECT session_id, client, candidate_body, candidate_at FROM ask_sessions
+          WHERE candidate_hash != '' AND candidate_at IS NOT NULL AND candidate_at <= ?`
+    ).all(now - PROMOTE_AFTER_MS);
+    const promoted = [];
+    for (const s of due) {
+      let body;
+      try {
+        body = JSON.parse(s.candidate_body);
+      } catch {
+        continue;
+      }
+      const generation = typeof body.generation === "string" ? body.generation : "";
+      const text = typeof body.text === "string" ? body.text : "";
+      const requestId = `text:${generation}`;
+      if (this.db.prepare("SELECT 1 FROM session_asks WHERE session_id = ? AND request_id = ?").get(s.session_id, requestId))
+        continue;
+      const idle = this.db.prepare(
+        `SELECT record FROM ask_events WHERE session_id = ? AND kind = 'Notification' AND record != ''`
+      ).all(s.session_id).some(({ record }) => {
+        try {
+          const r = JSON.parse(record);
+          return r.fields.notification === "idle_prompt" && r.generation === generation;
+        } catch {
+          return false;
+        }
+      });
+      const ctx = {
+        session_id: s.session_id,
+        client: s.client,
+        generation,
+        candidate_at: s.candidate_at,
+        idle_prompt: idle,
+        stop_key: typeof body.stop_key === "string" ? body.stop_key : ""
+      };
+      if (!status(ctx)) continue;
+      const filed = this.synthetic(s.session_id, "Promote", s.candidate_at, inbox, {
+        request_id: requestId,
+        generation,
+        fields: { question: lastParagraph(text), text }
+      });
+      if ((filed ?? 0) > 0) promoted.push(s.session_id);
+    }
+    return promoted;
+  }
+  /** Sessions with a live question or dialog, with the capture time of the oldest (the tick's mod fallback). */
+  liveBlocking() {
+    return this.db.prepare(
+      `SELECT session_id, MIN(client) AS client, MIN(created_at) AS since FROM session_asks
+          WHERE status = 'live' AND kind IN ('question', 'permission') GROUP BY session_id`
+    ).all();
+  }
+  /** Sessions with anything live, with when ingest last saw an event of theirs (the stale sweep). */
+  liveSessionsSeen() {
+    return this.db.prepare(
+      `SELECT s.session_id, s.client,
+                MAX(COALESCE((SELECT MAX(at) FROM ask_events e WHERE e.session_id = s.session_id), 0),
+                    COALESCE(s.candidate_at, 0)) AS last
+           FROM ask_sessions s
+          WHERE s.candidate_hash != ''
+             OR EXISTS (SELECT 1 FROM session_asks a WHERE a.session_id = s.session_id AND a.status = 'live')`
+    ).all();
+  }
+  /** Every request of a session, live or not, oldest first (`muster asks show`, tests). */
+  requests(sessionId) {
+    return this.db.prepare("SELECT * FROM session_asks WHERE session_id = ? ORDER BY created_at, request_id").all(sessionId);
+  }
+  /** What the session's marker must say: its epoch, and whether a request or a text candidate is live. */
+  markerState(sessionId) {
+    const session = this.session(sessionId);
+    const live = this.db.prepare("SELECT 1 FROM session_asks WHERE session_id = ? AND status = 'live' LIMIT 1").get(sessionId);
+    return { epoch: session?.epoch ?? 0, live: Boolean(live) || Boolean(session?.candidate_hash) };
+  }
+  /** The sessions whose marker must exist: a live request or a text candidate. */
+  liveSessions() {
+    return this.db.prepare(
+      `SELECT session_id FROM session_asks WHERE status = 'live'
+           UNION SELECT session_id FROM ask_sessions WHERE candidate_hash != ''`
+    ).all().map((r) => r.session_id);
+  }
+  /**
+   * Forgets old records: a quiet session's (no live request, no candidate) records lose their body after
+   * RECORD_KEEP_MS, and every event id goes after EVENT_KEEP_MS. Rows keep each request's status, so a record
+   * gone changes nothing that was already applied.
+   */
+  /**
+   * Takes the session-ask lock for `owner` (inside the caller's write transaction, so the check and the take are one
+   * step): free, already this owner's, or held by a process that is gone or silent for ASK_LOCK_MAX_AGE_MS.
+   */
+  lockTake(owner, pid, now, alive) {
+    const row = this.db.prepare("SELECT owner, pid, at FROM ask_lock WHERE id = 1").get();
+    if (row?.owner && row.owner !== owner && alive(row.pid) && now - row.at <= ASK_LOCK_MAX_AGE_MS)
+      return false;
+    this.db.prepare(
+      `INSERT INTO ask_lock (id, owner, pid, at) VALUES (1, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, pid = excluded.pid, at = excluded.at`
+    ).run(owner, pid, now);
+    return true;
+  }
+  /** Whether `owner` still holds the lock; with `now`, also marks it alive. */
+  lockOwned(owner, now) {
+    if (now === void 0)
+      return Boolean(
+        this.db.prepare("SELECT 1 FROM ask_lock WHERE id = 1 AND owner = ?").get(owner)
+      );
+    return Number(
+      this.db.prepare("UPDATE ask_lock SET at = ? WHERE id = 1 AND owner = ?").run(now, owner).changes
+    ) > 0;
+  }
+  /** Releases the lock if `owner` holds it; never another's. */
+  lockRelease(owner) {
+    return Number(
+      this.db.prepare("UPDATE ask_lock SET owner = '' WHERE id = 1 AND owner = ?").run(owner).changes
+    ) > 0;
+  }
+  prune(now = this.now()) {
+    this.db.prepare("DELETE FROM ask_events WHERE at < ?").run(now - EVENT_KEEP_MS);
+    this.db.prepare(
+      `UPDATE ask_events SET record = '' WHERE record != '' AND at < ?
+           AND session_id NOT IN (SELECT session_id FROM session_asks WHERE status = 'live')
+           AND session_id NOT IN (SELECT session_id FROM ask_sessions WHERE candidate_hash != '')`
+    ).run(now - RECORD_KEEP_MS);
+  }
+  session(sessionId) {
+    return this.db.prepare("SELECT * FROM ask_sessions WHERE session_id = ?").get(sessionId);
+  }
+};
+
+// apps/muster-plugin/src/grants.ts
+import { spawnSync } from "node:child_process";
+import { randomBytes as randomBytes3 } from "node:crypto";
+import {
+  chmodSync as chmodSync2,
+  existsSync as existsSync3,
+  lstatSync,
+  mkdirSync as mkdirSync2,
+  readFileSync,
+  realpathSync as realpathSync3,
+  renameSync as renameSync3,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+var ONE_SHOT_MAX_AGE_MS = 30 * 6e4;
+var COMMAND_MAX = 1e4;
+var LOCAL_SETTINGS = join3(".claude", "settings.local.json");
+var Grants = class {
+  db;
+  now;
+  constructor(db, opts) {
+    this.db = db;
+    this.now = opts.now;
+  }
+  /** Runs fn holding the database's write lock: a grant is used once, and one settings file edited at a time. */
+  tx(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+  /** The store's clock. */
+  time() {
+    return this.now();
+  }
+  get(id) {
+    return this.db.prepare("SELECT * FROM grants WHERE id = ?").get(id);
+  }
+  /** The grants not removed yet, oldest first. */
+  active() {
+    return this.db.prepare("SELECT * FROM grants WHERE removed_at IS NULL ORDER BY id").all();
+  }
+  /** The oldest one-shot grant of a session for this tool and exact input that still allows a call. */
+  usable(sessionId, toolName, hash, since) {
+    return this.db.prepare(
+      `SELECT * FROM grants WHERE session_id = ? AND one_shot = 1 AND removed_at IS NULL
+            AND tool_name = ? AND input_hash = ? AND created_at > ? ORDER BY id LIMIT 1`
+    ).get(sessionId, toolName, hash, since);
+  }
+  /** The unused one-shot grants made at or before `before`. */
+  oneShotUntil(before) {
+    return this.db.prepare(
+      "SELECT * FROM grants WHERE one_shot = 1 AND removed_at IS NULL AND created_at <= ? ORDER BY id"
+    ).all(before);
+  }
+  /** Whether another rule grant not removed yet put this rule in this file, so the rule must stay. */
+  ownedElsewhere(projectDir, rule, exceptId = 0) {
+    return Boolean(
+      this.db.prepare(
+        `SELECT 1 FROM grants WHERE one_shot = 0 AND project_dir = ? AND rule = ? AND preexisting = 0
+              AND removed_at IS NULL AND id != ? LIMIT 1`
+      ).get(projectDir, rule, exceptId)
+    );
+  }
+  insert(g) {
+    const { lastInsertRowid } = this.db.prepare(
+      `INSERT INTO grants (project_dir, rule, todo_id, session_id, one_shot, tool_name, input_hash, call,
+                             preexisting, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      g.projectDir ?? "",
+      g.rule ?? "",
+      g.todoId,
+      g.sessionId,
+      g.oneShot ? 1 : 0,
+      g.toolName ?? "",
+      g.inputHash ?? "",
+      g.call ?? "",
+      g.preexisting ? 1 : 0,
+      this.now()
+    );
+    return this.get(Number(lastInsertRowid));
+  }
+  /** Stops a grant; `used` also records that its call came. */
+  markRemoved(id, used) {
+    const now = this.now();
+    this.db.prepare("UPDATE grants SET removed_at = ?, used_at = COALESCE(used_at, ?) WHERE id = ?").run(now, used ? now : null, id);
+  }
+};
+function compoundPart(command2) {
+  let quote = "";
+  for (let i = 0; i < command2.length; i++) {
+    const c = command2[i];
+    const next = command2[i + 1] ?? "";
+    if (quote === "'") {
+      if (c === "'") quote = "";
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (c === "`" || c === "$" && next === "(") return "a command substitution";
+    if (quote === '"') {
+      if (c === '"') quote = "";
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "\n") return "a newline";
+    else if (c === ";") return '";"';
+    else if (c === "|") return next === "|" ? '"||"' : '"|"';
+    else if ((c === "<" || c === ">") && next === "(") return "a process substitution";
+    else if (c === "&") {
+      const prev = command2[i - 1] ?? "";
+      if (prev === ">" || prev === "<" || next === ">") continue;
+      return next === "&" ? '"&&"' : '"&"';
+    }
+  }
+  return void 0;
+}
+function ruleFor(toolName, toolInput) {
+  if (toolName === "Bash") {
+    const command2 = toolInput.command;
+    if (typeof command2 !== "string" || !command2) throw new Error("the Bash call has no command");
+    if (command2.includes("*"))
+      throw new Error(
+        'the command contains "*", which a Claude Code Bash rule reads as a wildcard'
+      );
+    if (command2 !== command2.trim())
+      throw new Error("the command starts or ends with whitespace, which a rule may not keep");
+    const odd = /[^\x20-\x7E\t\n]/u.exec(command2)?.[0];
+    if (odd)
+      throw new Error(
+        `the command holds \\u{${odd.codePointAt(0).toString(16)}}, and an exact rule takes only printable ASCII, space and tab`
+      );
+    if (command2.length > COMMAND_MAX)
+      throw new Error(
+        "the command is longer than 10,000 characters, which Claude Code always asks about"
+      );
+    const part = compoundPart(command2);
+    if (part)
+      throw new Error(
+        `it is a compound command (${part}), which Claude Code matches part by part, so one rule for the whole text does not let it through`
+      );
+    return `Bash(${command2})`;
+  }
+  if (toolName.startsWith("mcp__")) {
+    const parts = toolName.slice("mcp__".length).split("__");
+    const [server = "", tool = ""] = parts;
+    if (parts.length !== 2 || !server || !tool || server.endsWith("_") || /[()*\s]/.test(toolName))
+      throw new Error(
+        `the server name of ${toolName} holds "__" or ends in "_", so no rule names this one tool`
+      );
+    return toolName;
+  }
+  throw new Error(`Inbox rules cover only Bash and MCP calls, not ${toolName}`);
+}
+var git = (dir, ...args) => spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 1e4 });
+function settingsRoot(projectDir) {
+  const dir = resolve2(projectDir);
+  const res = git(
+    dir,
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-common-dir"
+  );
+  if (res.status !== 0) return dir;
+  const [top, common] = res.stdout.trim().split("\n");
+  if (!top) return dir;
+  const root = common && basename2(common) === ".git" ? dirname2(common) : top;
+  try {
+    if (realpathSync3(root) === realpathSync3(homedir3())) return dir;
+  } catch {
+  }
+  return root;
+}
+function gitIgnored(root) {
+  if (git(root, "rev-parse", "--is-inside-work-tree").status !== 0) return true;
+  return git(root, "check-ignore", "-q", LOCAL_SETTINGS).status === 0;
+}
+var lexists = (path) => {
+  try {
+    return lstatSync(path);
+  } catch {
+    return void 0;
+  }
+};
+function readSettings(root) {
+  const dir = join3(root, ".claude");
+  const path = join3(dir, "settings.local.json");
+  const refuse = (why) => {
+    throw new Error(
+      `${path}: ${why}; Muster writes rules only into the project's own file. Nothing was changed.`
+    );
+  };
+  const dirStat = lexists(dir);
+  if (dirStat?.isSymbolicLink()) refuse(`${dir} is a link`);
+  if (dirStat && !dirStat.isDirectory()) refuse(`${dir} is not a folder`);
+  if (dirStat && realpathSync3(dir) !== join3(realpathSync3(root), ".claude"))
+    refuse(`${dir} lies outside the project`);
+  const fileStat = lexists(path);
+  if (fileStat?.isSymbolicLink()) refuse("it is a link");
+  if (fileStat && !fileStat.isFile()) refuse("it is not a file");
+  if (!fileStat) return { data: {}, mode: void 0, path };
+  const text = readFileSync(path, "utf8");
+  let data;
+  try {
+    data = text.trim() ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`${path} is not valid JSON; fix it first. Nothing was changed.`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data))
+    throw new Error(`${path} is not valid JSON settings (not an object). Nothing was changed.`);
+  const settings = data;
+  const perms = settings.permissions;
+  if (perms !== void 0 && (!perms || typeof perms !== "object" || Array.isArray(perms)))
+    throw new Error(`${path}: permissions is not an object. Nothing was changed.`);
+  const allow = perms?.allow;
+  if (allow !== void 0 && (!Array.isArray(allow) || allow.some((r) => typeof r !== "string")))
+    throw new Error(`${path}: permissions.allow is not a list of rules. Nothing was changed.`);
+  return { data: settings, mode: fileStat.mode & 511, path };
+}
+function allowList(data) {
+  const perms = data.permissions ??= {};
+  return perms.allow ??= [];
+}
+function checkPlace(s) {
+  const dir = dirname2(s.path);
+  const refuse = (why) => {
+    throw new Error(
+      `${s.path}: ${why}; Muster writes rules only into the project's own file. Nothing was changed.`
+    );
+  };
+  const dirStat = lexists(dir);
+  if (!dirStat || dirStat.isSymbolicLink()) refuse(`${dir} is a link or gone`);
+  if (!dirStat.isDirectory()) refuse(`${dir} is not a folder`);
+  if (realpathSync3(dir) !== join3(realpathSync3(dirname2(dir)), ".claude"))
+    refuse(`${dir} lies outside the project`);
+  const fileStat = lexists(s.path);
+  if (fileStat?.isSymbolicLink()) refuse("it is a link");
+  if (fileStat && !fileStat.isFile()) refuse("it is not a file");
+}
+function writeSettings(s) {
+  mkdirSync2(dirname2(s.path), { recursive: true });
+  checkPlace(s);
+  const tmp = `${s.path}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  const mode = s.mode ?? 384;
+  try {
+    writeFileSync(tmp, JSON.stringify(s.data, null, 2) + "\n", { mode, flag: "wx" });
+    chmodSync2(tmp, mode);
+    checkPlace(s);
+    renameSync3(tmp, s.path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+function addOneShot(store2, g) {
+  if (!g.sessionId) throw new Error("A one-shot grant needs the session of the call.");
+  if (!/^[0-9a-f]{40}$/.test(g.inputHash))
+    throw new Error("A one-shot grant needs the sha1 of the call (40 hex characters).");
+  return store2.grants.tx(() => store2.grants.insert({ ...g, oneShot: true }));
+}
+function expireGrants(store2, now, maxAgeMs = ONE_SHOT_MAX_AGE_MS) {
+  return store2.grants.tx(() => {
+    const expired = store2.grants.oneShotUntil(now - maxAgeMs);
+    for (const g of expired) store2.grants.markRemoved(g.id, false);
+    return { expired };
+  });
+}
+function addRule(store2, opts) {
+  const root = settingsRoot(opts.projectDir);
+  const path = join3(root, LOCAL_SETTINGS);
+  const { grant, added } = store2.grants.tx(() => {
+    const settings = readSettings(root);
+    const allow = allowList(settings.data);
+    const present = allow.includes(opts.rule);
+    const grant2 = store2.grants.insert({
+      ...opts,
+      projectDir: root,
+      oneShot: false,
+      // a rule another grant added is Muster's, not the owner's
+      preexisting: present && !store2.grants.ownedElsewhere(root, opts.rule)
+    });
+    if (!present) {
+      allow.push(opts.rule);
+      writeSettings(settings);
+    }
+    return { grant: grant2, added: !present };
+  });
+  return { grant, path, added, ignored: gitIgnored(root) };
+}
+function removeGrant(store2, id) {
+  return store2.grants.tx(() => {
+    const grant = store2.grants.get(id);
+    if (!grant) throw new Error(`No grant G${id}.`);
+    if (grant.removed_at !== null) return false;
+    let removed = false;
+    if (!grant.one_shot && !grant.preexisting && !store2.grants.ownedElsewhere(grant.project_dir, grant.rule, id)) {
+      if (existsSync3(join3(grant.project_dir, LOCAL_SETTINGS))) {
+        const settings = readSettings(grant.project_dir);
+        const allow = allowList(settings.data);
+        const kept = allow.filter((r) => r !== grant.rule);
+        if (kept.length !== allow.length) {
+          settings.data.permissions.allow = kept;
+          writeSettings(settings);
+          removed = true;
+        }
+      }
+    }
+    store2.grants.markRemoved(id, false);
+    return removed;
+  });
+}
 
 // apps/muster-plugin/src/store.ts
-var STEWARD_FALLBACK_MS = 10 * 6e4;
+var TRIAGE_ROOM = "inbox";
+var TRIAGE_WOKE_AT = "triage_woke_at";
+var TRIAGE_WAKE_MESSAGE = "triage_wake_message";
+var TRIAGE_READ_AT = "triage_read_at";
+var SESSION_ASKS_MODES = ["members", "all", "off"];
+var CODEX_PERMISSION_OWNERS = ["notify", "blocked"];
+var SESSION_ASKS = "session_asks";
+var CODEX_PERMISSION_OWNER = "codex_permission_owner";
+function setting(name, value, allowed) {
+  if (!allowed.includes(value))
+    throw new Error(`${name} must be one of ${allowed.join(", ")}.`);
+  return value;
+}
+var TICK_SENDER = "inbox-tick";
+var ClosedRoomError = class extends Error {
+  roomId;
+  status;
+  constructor(roomId2, status) {
+    super(`Room "${roomId2}" is ${status}, so nothing was resolved.`);
+    this.roomId = roomId2;
+    this.status = status;
+  }
+};
 var LEDGER_KINDS = [
   "request",
   "claim",
@@ -39,7 +2951,7 @@ var LEDGER_ORDER = [
 var LEDGER_RECENT_MS = 7 * 864e5;
 var HUMAN_ACTIONS = ["done", "drop", "reply"];
 var AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
-var RESERVED_IDS = /* @__PURE__ */ new Set(["human", "system"]);
+var RESERVED_IDS = /* @__PURE__ */ new Set(["human", "system", TICK_SENDER]);
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS rooms (
   id               TEXT PRIMARY KEY,
@@ -95,6 +3007,18 @@ CREATE TABLE IF NOT EXISTS ledger (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ledger_room ON ledger (room_id, status);
+-- named locks (lock.ts): one row per waiting or holding muster lock process
+CREATE TABLE IF NOT EXISTS locks (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT NOT NULL,
+  who          TEXT NOT NULL,
+  why          TEXT NOT NULL DEFAULT '',
+  pid          INTEGER NOT NULL,
+  queued_at    INTEGER NOT NULL,
+  acquired_at  INTEGER,
+  heartbeat_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS locks_name ON locks (name, id);
 `;
 var MIGRATIONS = [
   "ALTER TABLE members ADD COLUMN last_poll_at INTEGER NOT NULL DEFAULT 0",
@@ -104,17 +3028,34 @@ var MIGRATIONS = [
   "ALTER TABLE members ADD COLUMN client TEXT",
   "ALTER TABLE members ADD COLUMN idle_since INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0",
-  "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"
+  "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
+  "ALTER TABLE messages ADD COLUMN to_agent TEXT NOT NULL DEFAULT ''"
 ];
-var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var sleep = (ms) => new Promise((resolve4) => setTimeout(resolve4, ms));
 var RoomStore = class {
   db;
   now;
   awayGraceMs;
+  /** Named locks, such as main for landing a branch (lock.ts). */
+  locks;
+  /** The Inbox: signals and the todos triaged from them (todos.ts). */
+  todos;
+  /** Allow rules the Inbox wrote for blocked calls (grants.ts); its table is part of the Inbox schema. */
+  grants;
+  /** What waits for the owner inside agent sessions (asks.ts); private, its tables are part of the Inbox schema. */
+  asks;
+  /** The owner's answers from the Inbox, with their delivery ids (answers.ts, D60). */
+  answers;
+  /** The folder of the database: Muster's home, where the session-ask files (asks/) live beside it. */
+  home;
   constructor(path = dbPath(), opts = {}) {
-    mkdirSync(dirname2(path), { recursive: true });
+    preparePrivateDb(path);
+    this.home = dirname3(path);
     this.db = new DatabaseSync2(path);
-    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+    this.db.exec(
+      `PRAGMA busy_timeout = ${Math.trunc(opts.busyTimeoutMs ?? 5e3)}; PRAGMA journal_mode = WAL;`
+    );
+    tightenDb(path);
     this.db.exec(SCHEMA);
     for (const sql of MIGRATIONS) {
       try {
@@ -123,11 +3064,27 @@ var RoomStore = class {
         if (!/duplicate column/i.test(err.message)) throw err;
       }
     }
+    if (this.db.prepare("SELECT 1 FROM members WHERE role = 'steward' LIMIT 1").get())
+      this.db.exec("UPDATE members SET role = 'member' WHERE role = 'steward'");
     this.now = opts.now ?? Date.now;
     this.awayGraceMs = opts.awayGraceMs ?? 9e4;
+    this.locks = new Locks(this.db, { now: this.now, alive: opts.alive });
+    ensureSearchIndex(this.db);
+    this.db.exec(DELIVERED_SCHEMA);
+    this.todos = new Todos(this.db, { now: this.now });
+    ensureTodosSchema(this.db, () => {
+      const waiting = this.db.prepare(
+        `SELECT l.* FROM ledger l JOIN rooms r ON r.id = l.room_id
+            WHERE l.status = 'waiting' AND r.status = 'open' ORDER BY l.updated_at, l.id`
+      ).all();
+      this.todos.ledgerBackfill(waiting);
+    });
+    this.grants = new Grants(this.db, { now: this.now });
+    this.asks = new Asks(this.db, { now: this.now });
+    this.answers = new Answers(this.db, { now: this.now });
   }
   createRoom(input) {
-    const id = `${slug(input.name)}-${randomBytes(3).toString("hex")}`;
+    const id = `${slug(input.name)}-${randomBytes4(3).toString("hex")}`;
     this.db.prepare(
       `INSERT INTO rooms (id, name, description, goals, mode, min_agents, turn_timeout_sec, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
@@ -180,9 +3137,13 @@ var RoomStore = class {
   }
   /** role: as given; on a rejoin without one the member keeps its role, a new member is a plain member. */
   join(roomId2, agentId, description, role) {
-    if (!AGENT_ID.test(agentId) || RESERVED_IDS.has(agentId)) {
+    if (role === "steward")
       throw new Error(
-        `Invalid agent_id "${agentId}": use 1-40 letters, digits, ".", "_" or "-" (not "human"/"system").`
+        "The steward role was removed (D60): join as a member. Agents address each other with @agent-id, and ask HUMAN with the signal tool or a message that mentions @HUMAN."
+      );
+    if (!AGENT_ID.test(agentId) || RESERVED_IDS.has(agentId.toLowerCase())) {
+      throw new Error(
+        `Invalid agent_id "${agentId}": use 1-40 letters, digits, ".", "_" or "-" (not "human", "system" or "${TICK_SENDER}").`
       );
     }
     return this.tx(() => {
@@ -191,18 +3152,21 @@ var RoomStore = class {
       const existing = this.member(roomId2, agentId);
       const rejoined = existing?.active === 1;
       const nextRole = role ?? (rejoined ? existing.role : "member");
-      if (nextRole === "steward") {
-        if (room.mode !== "chat")
-          throw new Error(`A steward works in chat rooms only; room "${roomId2}" uses turns.`);
-        const other = this.routing(roomId2).steward?.agentId;
-        if (other && other !== agentId)
+      if (nextRole === "triage") {
+        if (room.mode !== "chat" || room.name.trim().toLowerCase() !== TRIAGE_ROOM)
           throw new Error(
-            `Room "${roomId2}" already has a steward: ${other}. Ask HUMAN to remove it first.`
+            `A triage agent works only in the chat room named "${TRIAGE_ROOM}"; room "${roomId2}" is not it.`
+          );
+        const other = this.triage();
+        if (other && (other.room_id !== roomId2 || other.agent_id !== agentId))
+          throw new Error(
+            `There is already a triage agent: ${other.agent_id} in room "${other.room_id}". Ask HUMAN to remove it first.`
           );
       }
       if (rejoined) {
         this.db.prepare(
-          "UPDATE members SET description = ?, last_poll_at = ?, away = 0, role = ? WHERE room_id = ? AND agent_id = ?"
+          `UPDATE members SET description = ?, last_poll_at = ?, away = 0, role = ?, session_id = NULL, client = NULL
+              WHERE room_id = ? AND agent_id = ?`
         ).run(description, this.now(), nextRole, roomId2, agentId);
       } else {
         const { maxSeq } = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM members WHERE room_id = ?").get(roomId2);
@@ -212,15 +3176,15 @@ var RoomStore = class {
              ON CONFLICT (room_id, agent_id) DO UPDATE SET
                description = excluded.description, seq = excluded.seq, active = 1, removed = 0,
                joined_at = excluded.joined_at, last_poll_at = excluded.last_poll_at, away = 0,
-               role = excluded.role`
+               role = excluded.role, session_id = NULL, client = NULL`
         ).run(roomId2, agentId, description, maxSeq + 1, this.now(), this.now(), nextRole);
-        const as = nextRole === "steward" ? " as the room steward" : "";
+        const as = nextRole === "triage" ? " as the triage agent" : "";
         this.post(roomId2, "system", "system", `${agentId} joined${as}: ${description}`);
       }
       this.tick(roomId2);
-      const history = this.messages(roomId2);
-      this.markSeen(roomId2, agentId, history.at(-1)?.id ?? 0);
-      return { room: this.getRoom(roomId2), members: this.members(roomId2), history, rejoined };
+      const history2 = this.messages(roomId2);
+      this.markSeen(roomId2, agentId, history2.at(-1)?.id ?? 0);
+      return { room: this.getRoom(roomId2), members: this.members(roomId2), history: history2, rejoined };
     });
   }
   /**
@@ -252,7 +3216,7 @@ var RoomStore = class {
   /**
    * Poll until something concerns the agent, the room ends, or timeoutMs elapses.
    * - turns rooms: it is the agent's turn, or the human wrote.
-   * - chat rooms: the human wrote, or a message mentions the agent (@id, @all, or "id:" at the start).
+   * - chat rooms: a message mentions the agent (@id, @all, @everyone, or "id:" at the start).
    * Returning on a human message matters for clients that only read their user's input
    * between agent turns: the room is then the only way to reach a looping agent.
    */
@@ -266,25 +3230,42 @@ var RoomStore = class {
     }
     const routing = this.routing(roomId2);
     const newMessages = this.deliver(roomId2, agentId);
+    const addressed = newMessages.filter((m) => addressedTo(m, agentId, routing));
     return {
       ...state,
       newMessages,
-      /** a HUMAN message for this agent: with a steward, one that mentions nobody is the steward's */
-      human: newMessages.some(
-        (m) => m.kind === "human" && addressedTo(m, agentId, routing, this.now())
-      ),
-      mentioned: newMessages.some((m) => m.kind === "agent" && mentions(m.content, agentId))
+      addressed,
+      /** a HUMAN message for this agent */
+      human: addressed.some((m) => m.kind === "human"),
+      /** an agent's message for this agent */
+      mentioned: addressed.some((m) => m.kind === "agent")
     };
   }
   /** An unseen message from someone else that should wake the agent. */
   unseenWakeup(roomId2, agentId) {
     const unseen = this.db.prepare(
-      `SELECT id, kind, content, created_at FROM messages WHERE room_id = ? AND sender != ? AND kind != 'system'
+      `SELECT id, kind, content, created_at, to_agent FROM messages WHERE room_id = ? AND sender != ? AND kind != 'system'
            AND id > (SELECT last_seen FROM members WHERE room_id = ? AND agent_id = ?)`
     ).all(roomId2, agentId, roomId2, agentId);
     if (!unseen.length) return false;
     const routing = this.routing(roomId2);
-    return unseen.some((m) => addressedTo(m, agentId, routing, this.now()));
+    return unseen.some((m) => addressedTo(m, agentId, routing));
+  }
+  /** Messages by number, or the `limit` before `beforeId` (the latest without it), oldest first. */
+  readMessages(roomId2, {
+    ids,
+    beforeId,
+    limit = 20
+  } = {}) {
+    this.getRoom(roomId2);
+    if (ids) {
+      if (!ids.length) return [];
+      return this.db.prepare(
+        `SELECT * FROM messages WHERE room_id = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY id`
+      ).all(roomId2, ...ids);
+    }
+    const rows = this.db.prepare("SELECT * FROM messages WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?").all(roomId2, beforeId ?? Number.MAX_SAFE_INTEGER, limit);
+    return rows.reverse();
   }
   /** The room's ledger: open work first, then what finished in the last week (or everything with all). */
   ledger(roomId2, { all = false } = {}) {
@@ -302,22 +3283,23 @@ var RoomStore = class {
     const row = this.db.prepare("SELECT MAX(updated_at) AS at FROM ledger WHERE room_id = ?").get(roomId2);
     return row?.at ?? 0;
   }
-  /** Creates an item (no id: needs kind and title) or changes one. Only the room's steward writes. */
+  /**
+   * Creates an item (no id: needs kind and title; its owner defaults to the writer) or changes one. Any active
+   * member of a chat room writes; a member changes only its own items (owner, any case) or items nobody owns;
+   * HUMAN changes any through humanResolve.
+   */
   ledgerUpdate(roomId2, agentId, change) {
     return this.tx(() => {
-      const steward = this.routing(roomId2).steward?.agentId;
-      if (!steward) throw new Error(`Room "${roomId2}" has no steward, so nobody keeps its ledger.`);
-      if (steward !== agentId)
-        throw new Error(
-          `Only the room's steward (${steward}) writes the ledger; ask it with @${steward}.`
-        );
-      const oneOf = (field, value, allowed) => {
+      if (this.getRoom(roomId2).mode !== "chat")
+        throw new Error(`Room "${roomId2}" uses turns; the ledger is kept in chat rooms only.`);
+      this.requireMember(roomId2, agentId);
+      const oneOf2 = (field2, value, allowed) => {
         if (value !== void 0 && !allowed.includes(value))
-          throw new Error(`${field} must be one of ${allowed.join(", ")}.`);
+          throw new Error(`${field2} must be one of ${allowed.join(", ")}.`);
         return value;
       };
-      const kind = oneOf("kind", change.kind, LEDGER_KINDS);
-      const status = oneOf("status", change.status, LEDGER_STATUSES);
+      const kind = oneOf2("kind", change.kind, LEDGER_KINDS);
+      const status = oneOf2("status", change.status, LEDGER_STATUSES);
       const now = this.now();
       if (change.id === void 0) {
         if (!kind || !change.title?.trim())
@@ -329,16 +3311,21 @@ var RoomStore = class {
           roomId2,
           kind,
           change.title.trim(),
-          change.owner ?? "",
+          change.owner ?? agentId,
           status ?? "open",
           change.detail ?? "",
           change.refs ?? "",
           now,
           now
         );
-        return this.ledgerItem(roomId2, Number(lastInsertRowid));
+        const created = this.ledgerItem(roomId2, Number(lastInsertRowid));
+        this.todos.ledgerChanged(void 0, created);
+        return created;
       }
       const item = this.ledgerItem(roomId2, change.id);
+      const owner = item.owner.trim();
+      if (owner && owner.toLowerCase() !== agentId.toLowerCase())
+        throw new Error(`L${item.id} belongs to @${owner}; ask them, or ask HUMAN.`);
       const next = {
         ...item,
         ...Object.fromEntries(
@@ -359,59 +3346,78 @@ var RoomStore = class {
         roomId2,
         item.id
       );
-      return this.ledgerItem(roomId2, item.id);
+      const updated = this.ledgerItem(roomId2, item.id);
+      this.todos.ledgerChanged(item, updated);
+      return updated;
     });
   }
   /**
    * HUMAN closes (done), drops or answers (reply) a ledger item: one HUMAN message to the agent that asked, which
-   * says Approved or Not approved for an approval or decision, Done or Not needed for anything else
-   * (or to the steward when no member owns it), and the item finished with that message in its refs. The one
-   * ledger write that does not come from the steward.
+   * says Approved or Not approved for an approval or decision, Done or Not needed for anything else, with HUMAN's
+   * note, if any, on the next line, and the item finished with that message in its refs.
    */
   humanResolve(roomId2, id, action, text = "") {
+    return this.tx(() => this.resolveAsk(roomId2, id, action, text));
+  }
+  /**
+   * HUMAN closes or drops several ledger items at once, each as humanResolve does, with the same note. In one
+   * transaction, after checking that every item's room is open: it resolves all of them or none.
+   */
+  humanResolveAll(asks, action, text = "") {
     return this.tx(() => {
-      const room = this.getRoom(roomId2);
-      if (room.status !== "open") throw new Error(`Room "${roomId2}" is ${room.status}.`);
-      const item = this.ledgerItem(roomId2, id);
-      if (item.status === "done" || item.status === "dropped")
-        throw new Error(`L${id} is already ${item.status}.`);
-      const answer = text.trim();
-      if (action === "reply" && !answer) throw new Error("A reply needs the answer text.");
-      const members = this.members(roomId2);
-      const to = members.some((m) => m.agent_id === item.owner) ? item.owner : members.find((m) => m.role === "steward")?.agent_id;
-      const approval = item.kind === "approval" || item.kind === "decision";
-      const verdict = action === "done" ? approval ? "Approved" : "Done" : approval ? "Not approved" : "Not needed";
-      const said = action === "reply" ? `L${id}: ${answer}` : `${verdict}: L${id} ${item.title}`;
-      this.db.prepare("UPDATE rooms SET done_streak = 0 WHERE id = ?").run(roomId2);
-      const message = this.post(roomId2, "human", "human", to ? `@${to} ${said}` : said);
-      const detail = action === "reply" ? [item.detail.trim(), `HUMAN (#${message.id}): ${answer}`].filter(Boolean).join("\n") : item.detail;
-      this.db.prepare(
-        "UPDATE ledger SET status = ?, detail = ?, refs = ?, updated_at = ? WHERE room_id = ? AND id = ?"
-      ).run(
-        action === "drop" ? "dropped" : "done",
-        detail,
-        [item.refs.trim(), `#${message.id}`].filter(Boolean).join(" "),
-        this.now(),
-        roomId2,
-        id
-      );
-      return { item: this.ledgerItem(roomId2, id), message };
+      for (const roomId2 of new Set(asks.map((a) => a.room_id))) {
+        const { status } = this.getRoom(roomId2);
+        if (status !== "open") throw new ClosedRoomError(roomId2, status);
+      }
+      return asks.map((a) => this.resolveAsk(a.room_id, a.ledger_id, action, text));
     });
+  }
+  /** What HUMAN says to a ledger item's asker on done, drop or reply, and to whom (a member that owns it). */
+  ledgerVerdict(roomId2, id, action, text = "") {
+    const item = this.ledgerItem(roomId2, id);
+    const answer = text.trim();
+    const to = this.members(roomId2).some((m) => m.agent_id === item.owner) ? item.owner : "";
+    const approval = item.kind === "approval" || item.kind === "decision";
+    const verdict = action === "done" ? approval ? "Approved" : "Done" : approval ? "Not approved" : "Not needed";
+    const said = action === "reply" ? `L${id}: ${answer}` : `${verdict}: L${id} ${item.title}${answer ? `
+${answer}` : ""}`;
+    return { to, said };
+  }
+  resolveAsk(roomId2, id, action, text, ref) {
+    const room = this.getRoom(roomId2);
+    if (room.status !== "open") throw new Error(`Room "${roomId2}" is ${room.status}.`);
+    const item = this.ledgerItem(roomId2, id);
+    if (item.status === "done" || item.status === "dropped")
+      throw new Error(`L${id} is already ${item.status}.`);
+    const answer = text.trim();
+    if (action === "reply" && !answer) throw new Error("A reply needs the answer text.");
+    const { to, said } = this.ledgerVerdict(roomId2, id, action, text);
+    this.db.prepare("UPDATE rooms SET done_streak = 0 WHERE id = ?").run(roomId2);
+    const message = ref === void 0 ? this.post(roomId2, "human", "human", to ? `@${to} ${said}` : said, false, to) : null;
+    const tag = message ? `#${message.id}` : ref;
+    const detail = action === "reply" ? [item.detail.trim(), `HUMAN (${tag}): ${answer}`].filter(Boolean).join("\n") : item.detail;
+    this.db.prepare(
+      "UPDATE ledger SET status = ?, detail = ?, refs = ?, updated_at = ? WHERE room_id = ? AND id = ?"
+    ).run(
+      action === "drop" ? "dropped" : "done",
+      detail,
+      [item.refs.trim(), tag].filter(Boolean).join(" "),
+      this.now(),
+      roomId2,
+      id
+    );
+    const resolved = this.ledgerItem(roomId2, id);
+    this.todos.ledgerChanged(item, resolved);
+    return { item: resolved, message };
   }
   ledgerItem(roomId2, id) {
     const item = this.db.prepare("SELECT * FROM ledger WHERE room_id = ? AND id = ?").get(roomId2, id);
     if (!item) throw new Error(`No ledger item L${id} in room "${roomId2}".`);
     return item;
   }
-  /** The room's mode and its active steward, for addressedTo. */
+  /** The room's mode, for addressedTo. */
   routing(roomId2) {
-    const { mode } = this.getRoom(roomId2);
-    if (mode !== "chat") return { mode, steward: null };
-    const row = this.db.prepare(
-      `SELECT agent_id, last_seen FROM members
-          WHERE room_id = ? AND role = 'steward' AND active = 1 AND removed = 0`
-    ).get(roomId2);
-    return { mode, steward: row ? { agentId: row.agent_id, lastSeen: row.last_seen } : null };
+    return { mode: this.getRoom(roomId2).mode };
   }
   /** Messages from others the agent has not seen yet; advances the agent's read cursor. */
   deliver(roomId2, agentId) {
@@ -443,7 +3449,11 @@ var RoomStore = class {
       }
       if (!content.trim()) throw new Error("Message is empty.");
       this.db.prepare("UPDATE members SET last_poll_at = ? WHERE room_id = ? AND agent_id = ?").run(this.now(), roomId2, agentId);
-      this.post(roomId2, agentId, "agent", content, done);
+      const message = this.post(roomId2, agentId, "agent", content, done);
+      if (mentionedIds(content).has("human"))
+        this.todos.add(
+          roomAskSignal({ room_id: roomId2, agent: agentId, message_id: message.id, content })
+        );
       const streak = done ? room.done_streak + 1 : 0;
       this.db.prepare("UPDATE rooms SET done_streak = ? WHERE id = ?").run(streak, roomId2);
       if (done && this.everyoneAgreed(roomId2, members)) {
@@ -477,13 +3487,58 @@ var RoomStore = class {
     });
   }
   /** Out-of-turn message from the human owner. */
-  say(roomId2, content) {
+  /** HUMAN posts in the room; `to` names an answer's one addressee (D60), which alone it wakes. */
+  say(roomId2, content, to = "") {
     return this.tx(() => {
       const room = this.getRoom(roomId2);
       if (room.status !== "open") throw new Error(`Room "${roomId2}" is ${room.status}.`);
       this.db.prepare("UPDATE rooms SET done_streak = 0 WHERE id = ?").run(roomId2);
-      return this.post(roomId2, "human", "human", content);
+      return this.post(roomId2, "human", "human", content, false, to);
     });
+  }
+  /**
+   * One Inbox round (inbox-tick.ts): when signals wait for triage, the triage agent is woken with `text`, an agent
+   * message from TICK_SENDER that mentions it. In a chat room an agent message reaches only the members it
+   * mentions, and every wake path (the Claude wake hook, the extension's waker, Grok's listen) wakes on one.
+   * Unless `force`, nobody is woken when the last wake is less than `minIntervalMs` before `at`, or while the
+   * triage agent has not read it. The lookup, the count, the checks and the post are one transaction, so two
+   * ticks at once wake triage once, and a room that closes meanwhile means there is no triage agent.
+   */
+  wakeTriage(input) {
+    return this.tx(() => {
+      const triage = this.triage();
+      if (!triage) return { woke: false, reason: "no triage agent" };
+      this.reconcile();
+      const count3 = this.todos.triageCount();
+      if (!count3) return { woke: false, reason: "nothing new" };
+      const last = positive(this.todos.meta(TRIAGE_WOKE_AT));
+      if (!input.force && last !== void 0) {
+        if (input.at - last < input.minIntervalMs)
+          return { woke: false, reason: "too soon", count: count3, last_wake: last };
+        const wakeId = positive(this.todos.meta(TRIAGE_WAKE_MESSAGE));
+        const readInbox = (positive(this.todos.meta(TRIAGE_READ_AT)) ?? 0) >= last;
+        const unread = !readInbox && wakeId !== void 0 && this.db.prepare(
+          `SELECT 1 FROM messages msg JOIN members m ON m.room_id = msg.room_id
+                WHERE msg.id = ? AND msg.room_id = ? AND m.agent_id = ? AND m.last_seen < msg.id`
+        ).get(wakeId, triage.room_id, triage.agent_id);
+        if (unread) return { woke: false, reason: "not yet read", count: count3, last_wake: last };
+      }
+      const room = this.getRoom(triage.room_id);
+      if (room.status !== "open") return { woke: false, reason: "no triage agent" };
+      const message = this.post(
+        triage.room_id,
+        TICK_SENDER,
+        "agent",
+        input.text(triage.agent_id, count3)
+      );
+      this.todos.setMeta(TRIAGE_WOKE_AT, String(input.at));
+      this.todos.setMeta(TRIAGE_WAKE_MESSAGE, String(message.id));
+      return { woke: true, count: count3, ...triage, message_id: message.id };
+    });
+  }
+  /** The triage agent read the Inbox (inbox_pending): a wake before now counts as read (wakeTriage). */
+  triageRead() {
+    this.tx(() => this.todos.setMeta(TRIAGE_READ_AT, String(this.now())));
   }
   close(roomId2) {
     this.tx(() => {
@@ -491,6 +3546,532 @@ var RoomStore = class {
       this.db.prepare(`UPDATE rooms SET status = 'closed' WHERE id = ?`).run(roomId2);
       this.post(roomId2, "system", "system", "Room closed by the human.");
     });
+  }
+  /** Messages and ledger items that match every word of the query, the best match first (search.ts). */
+  search(query, opts = {}) {
+    if (opts.roomId) this.getRoom(opts.roomId);
+    return search(this.db, query, opts);
+  }
+  /** Counts the text a tool handed an agent (delivered.ts). */
+  recordDelivered(roomId2, agentId, tool, chars) {
+    recordDelivered(this.db, { roomId: roomId2, agentId, tool, chars, at: this.now() });
+  }
+  /** What Muster handed each agent over the last `days` days, in one room or all (delivered.ts). */
+  usage(roomId2, days = 7) {
+    if (roomId2) this.getRoom(roomId2);
+    return usage(this.db, { roomId: roomId2, days, now: this.now() });
+  }
+  // --- the Inbox (todos.ts) ---
+  /** Stores a signal; it may join its key's todo at once, or close it when it resolves. */
+  signal(input) {
+    return this.tx(() => this.todos.add(input));
+  }
+  /** The signals waiting for triage, oldest first. */
+  untriaged() {
+    return this.tx(() => {
+      this.reconcile();
+      return this.todos.untriaged();
+    });
+  }
+  /** Open, delegated and snoozed todos; with `all`, also the recently done ones. */
+  todosList(opts = {}) {
+    return this.tx(() => this.todos.list(opts));
+  }
+  /** The triage writer: creates or updates a todo and links signals to it. */
+  todoUpsert(change) {
+    return this.tx(() => this.todos.upsert(change));
+  }
+  /**
+   * The triage agent's inbox_todo: todoUpsert, refused (privateRefusal, naming only the id) for a private todo or a
+   * session-ask signal, checked in the same transaction.
+   */
+  triageUpsert(change) {
+    return this.tx(() => {
+      this.todos.refusePrivate([change.id], change.signal_ids);
+      return this.todos.upsert(change);
+    });
+  }
+  /** The triage agent's merge: todoMerge, refused when either todo is private. */
+  triageMerge(fromId, intoId) {
+    return this.tx(() => {
+      this.todos.refusePrivate([fromId, intoId]);
+      return this.todos.merge(fromId, intoId);
+    });
+  }
+  /** What the triage agent's inbox_pending shows: no private todo, no session-ask signal (Todos.triageSnapshot). */
+  triageSnapshot() {
+    return this.tx(() => {
+      this.reconcile();
+      return this.todos.triageSnapshot();
+    });
+  }
+  /** Whose session asks are captured: inbox_meta session_asks, members unless the owner set another. */
+  sessionAsksMode() {
+    const value = this.tx(() => this.todos.meta(SESSION_ASKS));
+    return SESSION_ASKS_MODES.includes(value ?? "") ? value : "members";
+  }
+  /**
+   * Sets session_asks (the owner's `muster inbox config session-asks`; the caller checks requireOwner) and mirrors
+   * it to asks/mode beside the database, so the capture hook reads "off" without opening the database. The mirror
+   * is written inside the same write transaction: the database's write lock is the one lock every setter and
+   * healSessionAsksMirror take, so no other writer commits between this one's update and its mirror, and the
+   * mirror ends as the database ends. A failed mirror write rolls the update back. (A COMMIT that fails after the
+   * rename would leave the mirror ahead; the next heal puts it back.)
+   */
+  setSessionAsksMode(value) {
+    const mode = setting("session-asks", value, SESSION_ASKS_MODES);
+    this.tx(() => {
+      this.todos.setMeta(SESSION_ASKS, mode);
+      this.writeSessionAsksMirror(mode);
+    });
+    return mode;
+  }
+  /**
+   * Rewrites asks/mode from the database when it is missing or differs, under the write lock as setSessionAsksMode;
+   * true when it wrote. With nothing set and no file, there is nothing to heal: a missing mirror means the default.
+   */
+  healSessionAsksMirror() {
+    return this.tx(() => {
+      const set = this.todos.meta(SESSION_ASKS);
+      const mode = SESSION_ASKS_MODES.includes(set ?? "") ? set : "members";
+      let current;
+      try {
+        current = readFileSync2(join4(this.home, "asks", "mode"), "utf8");
+      } catch {
+        current = void 0;
+      }
+      if (current === mode || current === void 0 && set === void 0) return false;
+      this.writeSessionAsksMirror(mode);
+      return true;
+    });
+  }
+  /** asks/mode, 0600 in a 0700 folder, written whole and renamed into place. Only inside the write lock. */
+  writeSessionAsksMirror(mode) {
+    const dir = join4(this.home, "asks");
+    mkdirSync3(dir, { recursive: true, mode: 448 });
+    tighten(dir, 448);
+    const file = join4(dir, "mode");
+    const temp = `${file}.${process.pid}.${randomBytes4(4).toString("hex")}`;
+    writeFileSync2(temp, mode, { mode: 384 });
+    renameSync4(temp, file);
+  }
+  /** Who owns a Codex permission dialog: inbox_meta codex_permission_owner, notify unless the owner set another. */
+  codexPermissionOwner() {
+    const value = this.tx(() => this.todos.meta(CODEX_PERMISSION_OWNER));
+    return CODEX_PERMISSION_OWNERS.includes(value ?? "") ? value : "notify";
+  }
+  /** Sets codex_permission_owner (the owner's; the caller checks requireOwner). Only ingest reads it: no mirror. */
+  setCodexPermissionOwner(value) {
+    const owner = setting("codex-permission-owner", value, CODEX_PERMISSION_OWNERS);
+    this.tx(() => this.todos.setMeta(CODEX_PERMISSION_OWNER, owner));
+    return owner;
+  }
+  /** Whether a todo holds a session ask, which makes it the owner's alone (Todos.isPrivate). */
+  todoIsPrivate(id) {
+    return this.tx(() => this.todos.isPrivate(id));
+  }
+  /** Links waiting signals to a todo that is not done; a signal of another todo needs merge. */
+  todoLink(todoId2, signalIds) {
+    return this.tx(() => this.todos.link(todoId2, signalIds));
+  }
+  /** Moves the signals of `fromId` into `intoId` and closes `fromId` as merged. */
+  todoMerge(fromId, intoId) {
+    return this.tx(() => this.todos.merge(fromId, intoId));
+  }
+  /** Hides a todo until `until` (ms); a past time reopens it at the next listing. */
+  todoSnooze(id, until) {
+    return this.tx(() => this.todos.snooze(id, until));
+  }
+  /** Closes a todo; `by` says who: human, source, merged, or the delegated agent. */
+  todoClose(id, by) {
+    return this.tx(() => this.todos.close(id, by));
+  }
+  /** Opens a done todo again: the undo of a close. */
+  todoReopen(id) {
+    return this.tx(() => this.todos.reopen(id));
+  }
+  /** Hands a todo to an agent: status delegated until that agent finishes. */
+  todoDelegate(id, agent) {
+    return this.tx(() => this.todos.delegate(id, agent));
+  }
+  /** Adds a line to a todo's findings. */
+  todoNote(id, text) {
+    return this.tx(() => this.todos.note(id, text));
+  }
+  /**
+   * The delegated agent finished a todo: its note joins the findings and the todo closes, closed by that agent.
+   * Refused for any other agent, and for a todo that is not delegated. A delegate never finishes someone else's
+   * ledger ask: its own unfinished asks are dropped (dropOwnAsk), and any other one refuses the whole call.
+   */
+  todoDone(id, agent, note) {
+    return this.tx(() => {
+      this.todos.refusePrivate([id]);
+      const todo = this.todos.get(id);
+      if (todo.status === "done") throw new Error(`T${id} is already done.`);
+      if (!todo.delegate) throw new Error(`T${id} is not delegated.`);
+      if (todo.delegate !== agent) throw new Error(`T${id} is delegated to ${todo.delegate}.`);
+      const asks = this.unfinishedAsks(this.todos.ledgerAsks(id));
+      const other = asks.find((item) => item.owner.trim() !== agent);
+      if (other)
+        throw new Error(
+          `T${id} holds L${other.id}, which ${other.owner.trim() || "nobody"} owns and which still waits in the ledger; tell HUMAN in the room that your part is done, and HUMAN closes it from the Inbox.`
+        );
+      this.todos.note(id, note);
+      for (const item of asks) this.dropOwnAsk(item, agent, note);
+      const after = this.todos.get(id);
+      return after.status === "done" ? after : this.todos.close(id, agent);
+    });
+  }
+  /** The triage agent: the active member with that role in an open room (join keeps it to one), if any. */
+  triage() {
+    return this.db.prepare(
+      `SELECT m.room_id, m.agent_id FROM members m JOIN rooms r ON r.id = m.room_id
+          WHERE m.role = 'triage' AND m.active = 1 AND r.status = 'open'
+          ORDER BY m.joined_at LIMIT 1`
+    ).get();
+  }
+  /**
+   * An agent says a todo it raised is no longer needed: its note joins the findings and the todo closes, closed
+   * by the agent. Only when every signal of the todo came from that agent (agent:<id> or blocked:<id>). A ledger ask
+   * closes only through the ledger: the agent's own items are dropped (dropOwnAsk), which closes the todo through
+   * ledgerChanged; any other unfinished item refuses the whole call.
+   */
+  todoResolve(id, agent, note) {
+    return this.tx(() => {
+      this.todos.refusePrivate([id]);
+      const todo = this.todos.get(id);
+      if (todo.status === "done") throw new Error(`T${id} is already done.`);
+      const asks = this.ownAsks(this.todos.ledgerAsks(id), agent);
+      const own2 = /* @__PURE__ */ new Set([`agent:${agent}`, `blocked:${agent}`]);
+      const sources = this.todos.plainSources(id);
+      const others = sources.filter((x) => !own2.has(x));
+      if (others.length)
+        throw new Error(
+          `T${id} also has signals from ${others.join(", ")}, so ${agent} cannot close it; only HUMAN can.`
+        );
+      if (!sources.length && !asks.length)
+        throw new Error(`T${id} has no signals from ${agent}, so ${agent} cannot close it.`);
+      this.todos.note(id, note);
+      for (const item of asks) this.dropOwnAsk(item, agent, note);
+      const after = this.todos.get(id);
+      return after.status === "done" ? after : this.todos.close(id, agent);
+    });
+  }
+  /**
+   * An agent says the cause of a key it raised is over: a resolving signal for the key, from the agent, which
+   * retires the key's waiting signals or closes its todo (todos.ts). Only when the key's newest live signal is the
+   * agent's own. A ledger key resolves only through the ledger: the agent's own item is dropped (dropOwnAsk).
+   */
+  signalResolve(roomId2, agent, key, note) {
+    return this.tx(() => {
+      const k = key.trim();
+      const asks = this.todos.keyLedgerAsks(k);
+      if (asks.length || k.startsWith("ledger:")) {
+        const items = this.ownAsks(
+          asks.map((a) => ({ ...a, status: this.ledgerItem(a.room_id, a.ledger_id).status })),
+          agent
+        );
+        if (!items.length) throw new Error(`No open signal has key "${k}".`);
+        let resolving;
+        for (const item of items) resolving = this.dropOwnAsk(item, agent, note) ?? resolving;
+        if (!resolving) throw new Error(`No open signal has key "${k}".`);
+        return resolving;
+      }
+      const newest = this.todos.newestLiveOfKey(k);
+      if (!newest) throw new Error(`No open signal has key "${k}".`);
+      if (newest.source !== `agent:${agent}` && newest.source !== `blocked:${agent}`)
+        throw new Error(
+          `The newest signal of key "${k}" came from ${newest.source}, not ${agent}.`
+        );
+      return this.todos.add({
+        source: `agent:${agent}`,
+        text: note,
+        key: k,
+        room_id: roomId2,
+        resolves: true
+      });
+    });
+  }
+  /** The ledger items among `asks` that are not done or dropped. Callers must already be inside tx. */
+  unfinishedAsks(asks) {
+    return asks.filter((a) => a.status !== "done" && a.status !== "dropped").map((a) => this.ledgerItem(a.room_id, a.ledger_id));
+  }
+  /**
+   * The unfinished ledger items among `asks`, each one the agent's own (its owner); throws for the first that is
+   * not, naming its owner. Callers must already be inside tx.
+   */
+  ownAsks(asks, agent) {
+    const items = this.unfinishedAsks(asks);
+    const other = items.find((item) => item.owner.trim() !== agent);
+    if (other)
+      throw new Error(
+        `L${other.id} is owned by ${other.owner.trim() || "nobody"}; it closes when that ledger item is finished.`
+      );
+    return items;
+  }
+  /**
+   * The owner of a ledger item drops it, being no longer needed: a system message in its room, the note in its
+   * detail, and the resolving signal ledgerChanged adds; only of its own item. Unlike a message, it does not reset the room's done_streak, and it does not require
+   * the agent to still be a member of the item's room (only that the room is open). Callers must already be inside
+   * tx.
+   */
+  dropOwnAsk(item, agent, note) {
+    const { status } = this.getRoom(item.room_id);
+    if (status !== "open") throw new Error(`Room "${item.room_id}" is ${status}.`);
+    const said = note.trim();
+    const message = this.post(
+      item.room_id,
+      "system",
+      "system",
+      `${agent} dropped L${item.id} ${item.title}: ${said}`
+    );
+    this.db.prepare(
+      `UPDATE ledger SET status = 'dropped', detail = ?, refs = ?, updated_at = ?
+          WHERE room_id = ? AND id = ?`
+    ).run(
+      [item.detail.trim(), `Dropped by ${agent}: ${said}`].filter(Boolean).join("\n"),
+      [item.refs.trim(), `#${message.id}`].filter(Boolean).join(" "),
+      this.now(),
+      item.room_id,
+      item.id
+    );
+    return this.todos.ledgerChanged(item, this.ledgerItem(item.room_id, item.id));
+  }
+  /** One todo with its newest signals, done or not. */
+  todo(id) {
+    return this.tx(() => this.todos.get(id));
+  }
+  /** Every blocked-call signal of a todo, oldest first. */
+  todoBlockedSignals(id) {
+    return this.tx(() => this.todos.blockedSignals(id));
+  }
+  /** Every ledger item a todo's signals came from, with its current status. */
+  todoLedgerAsks(id) {
+    return this.tx(() => this.todos.ledgerAsks(id));
+  }
+  /**
+   * The Inbox at one moment, in one transaction: the todos (ended snoozes reopened first), the newest `limit`
+   * signals waiting for triage with their total, and the session-ask projection (asks.ts). The projection is
+   * private: only the owner's own interfaces may get it, never the triage agent.
+   */
+  inboxSnapshot(opts = {}) {
+    return this.tx(() => {
+      this.reconcile();
+      return { ...this.todos.snapshot(opts), asks: this.asks.list() };
+    });
+  }
+  /** One session's entry in the session-ask projection, or null when nothing of it is live. */
+  askView(sessionId) {
+    return this.tx(() => this.asks.view(sessionId));
+  }
+  /**
+   * Ingests one session-ask capture record in its own transaction (Asks.ingest), with session_asks and
+   * codex_permission_owner read in that same transaction. `held`: stop-hook.js held this Stop.
+   */
+  ingestAsk(record, lookup, opts = {}) {
+    return this.tx(() => {
+      if (opts.owner !== void 0 && !this.asks.lockOwned(opts.owner)) throw new AskLockLost();
+      return this.asks.ingest(
+        record,
+        lookup,
+        {
+          mode: this.todos.meta(SESSION_ASKS) ?? "members",
+          codexPermissionOwner: this.todos.meta(CODEX_PERMISSION_OWNER) ?? "notify"
+        },
+        this.askInbox(),
+        opts.held ? { held: true } : {}
+      );
+    });
+  }
+  /** Takes the session-ask lock (asks.ts lockTake); `alive` tells whether a holder's pid still runs. */
+  askLockTake(owner, pid, now, alive = pidAlive) {
+    return this.tx(() => this.asks.lockTake(owner, pid, now, alive));
+  }
+  /** Marks the lock alive; false when `owner` no longer holds it. */
+  askLockTouch(owner, now) {
+    return this.tx(() => this.asks.lockOwned(owner, now));
+  }
+  askLockRelease(owner) {
+    return this.tx(() => this.asks.lockRelease(owner));
+  }
+  /** Where ingest writes in the Inbox. Only inside tx. */
+  askInbox() {
+    return {
+      signal: (input) => this.todos.add(input),
+      raise: (todoId2, priority) => this.todos.raisePriority(todoId2, priority)
+    };
+  }
+  /** Files the text candidates whose session `status` says is idle (Asks.promote); returns their sessions. */
+  promoteAsks(status, now = this.now()) {
+    return this.tx(() => this.asks.promote(now, status, this.askInbox()));
+  }
+  /** Applies one of Muster's own records to a session (Asks.synthetic: ModIdle, Sweep, Drop, Resolve, Promote). */
+  askEvent(sessionId, event, at, more = {}) {
+    return this.tx(() => this.asks.synthetic(sessionId, event, at, this.askInbox(), more));
+  }
+  /** Sessions with a live question or dialog (Asks.liveBlocking). */
+  askLiveBlocking() {
+    return this.tx(() => this.asks.liveBlocking());
+  }
+  /** Sessions with anything live and when ingest last saw them (Asks.liveSessionsSeen). */
+  askLiveSessionsSeen() {
+    return this.tx(() => this.asks.liveSessionsSeen());
+  }
+  /**
+   * The owner's reply into a session, revalidated in this transaction (Asks.reply): throws AskMoved when the
+   * session moved on, else stores it as pending and returns its delivery id.
+   */
+  askReply(sessionId, opts) {
+    return this.tx(() => this.asks.reply(sessionId, opts));
+  }
+  /** How a reply's send went (Asks.delivery); returns its state after the call. */
+  askDelivery(deliveryId, state) {
+    return this.tx(() => this.asks.delivery(deliveryId, state));
+  }
+  /** Records an answer the owner gives from the Inbox (answers.ts), and settles its todo (a room answer is posted). */
+  answerRecord(input) {
+    return this.tx(() => {
+      const answer = this.answers.record(input);
+      this.settle(answer.todo_id);
+      return answer;
+    });
+  }
+  /** Records how an answer's send went, and settles its todo. */
+  answerReport(id, state, why = "") {
+    return this.tx(() => {
+      const before = this.answers.get(id);
+      const answer = this.answers.report(id, state, why);
+      this.settle(
+        answer.todo_id,
+        this.answers.isDelivered(before.state) && !this.answers.isDelivered(answer.state)
+      );
+      return answer;
+    });
+  }
+  /**
+   * Gives answers in one transaction (deviation 18): checks every room is open (ClosedRoomError, as
+   * humanResolveAll), then for each posts its room message (with to_agent) when its channel is the room,
+   * records it and resolves its ledger asks with that message or the answer's id as their ref; then settles each
+   * todo once. The answer is recorded before its asks resolve, so an undelivered one keeps its todo open
+   * (Todos.add).
+   */
+  answerGiveAll(list) {
+    return this.tx(() => {
+      const rooms = /* @__PURE__ */ new Set();
+      for (const g of list) {
+        if (g.channel === "room") rooms.add(g.room_id);
+        for (const r of g.resolves ?? []) rooms.add(r.room_id);
+      }
+      for (const roomId2 of rooms) {
+        const { status } = this.getRoom(roomId2);
+        if (status !== "open") throw new ClosedRoomError(roomId2, status);
+      }
+      const given = list.map(({ resolves, ...input }) => {
+        let message = null;
+        if (input.channel === "room") {
+          this.db.prepare("UPDATE rooms SET done_streak = 0 WHERE id = ?").run(input.room_id);
+          const content = input.agent ? `@${input.agent} ${input.text}` : input.text;
+          message = this.post(input.room_id, "human", "human", content, false, input.agent);
+        }
+        const answer = this.answers.record({ ...input, message_id: message?.id ?? null });
+        const ref = message ? `#${message.id}` : `answer ${answer.delivery_id}`;
+        for (const r of resolves ?? [])
+          this.resolveAsk(r.room_id, r.ledger_id, r.action, r.note, ref);
+        return { id: answer.delivery_id, message };
+      });
+      for (const todoId2 of new Set(list.map((g) => g.todo_id))) this.settle(todoId2);
+      return given.map(({ id, message }) => ({ answer: this.answers.get(id), message }));
+    });
+  }
+  /**
+   * The one rule for a todo with answers (deviation 18); inside tx. It closes when one of its answers finished it
+   * (closes, whichever answer that was), none is undelivered and no session ask in it is live. `lost`: an answer
+   * that was delivered is now failed or unknown, so a todo that is done opens again for the owner to copy it.
+   */
+  settle(todoId2, lost = false) {
+    const todo = this.todos.get(todoId2);
+    if (todo.status === "done") {
+      if (lost && todo.closed_by !== "merged") this.todos.reopen(todoId2);
+      return;
+    }
+    if (this.answers.closesTodo(todoId2) && !this.answers.undelivered(todoId2).length && !this.asks.liveSessionsOf(todoId2).length)
+      this.todos.close(todoId2, "human");
+  }
+  answerClaim(id) {
+    return this.tx(() => this.answers.claim(id));
+  }
+  answerRelease(id, why) {
+    this.tx(() => this.answers.release(id, why));
+  }
+  answerUndelivered(todoId2) {
+    return this.tx(() => this.answers.undelivered(todoId2));
+  }
+  answersPending() {
+    return this.tx(() => this.answers.pending());
+  }
+  answersRecent() {
+    return this.tx(() => this.answers.recent());
+  }
+  /** One reply with its private text (tests, `asks show`). */
+  askReplyRow(deliveryId) {
+    return this.tx(() => this.asks.replyRow(deliveryId));
+  }
+  /** Whether a todo holds a live session-ask request (then only its session, or the owner's close, ends it). */
+  askTodoLive(todoId2) {
+    return this.tx(() => this.asks.liveSessionsOf(todoId2).length > 0);
+  }
+  /**
+   * The owner closes a todo (`inbox act close`): the live session asks in it are dropped first (a Drop record per
+   * session, through the ask rules), in the same transaction, and the todo is closed by the owner even when that
+   * drop already closed it.
+   */
+  todoOwnerClose(id) {
+    return this.tx(() => {
+      const now = this.now();
+      for (const sid of this.asks.liveSessionsOf(id))
+        this.asks.synthetic(sid, "Drop", now, this.askInbox());
+      if (this.todos.get(id).status !== "done") return this.todos.close(id, "human");
+      return this.todos.closedBy(id, "human");
+    });
+  }
+  /**
+   * The owner's Undo of that close: reopens the todo and brings back its session asks that only the Drop ended
+   * (Asks.undrop); what the session answered or ended meanwhile stays over.
+   */
+  todoOwnerReopen(id) {
+    return this.tx(() => {
+      const todo = this.todos.reopen(id);
+      return this.asks.undrop(id, this.askInbox()).length ? this.todos.get(id) : todo;
+    });
+  }
+  /** Whether the todo holds session asks the owner's close dropped (its reopen brings them back). */
+  askTodoDropped(id) {
+    return this.tx(() => this.asks.droppedIn(id));
+  }
+  /** Every request of a session, whatever its status, oldest first. Private, like the projection. */
+  askRequests(sessionId) {
+    return this.tx(() => this.asks.requests(sessionId));
+  }
+  /** What a session's asks/<session>.live marker must say (ask-ingest.ts syncMarker). */
+  askMarkerState(sessionId) {
+    return this.tx(() => this.asks.markerState(sessionId));
+  }
+  /** The sessions that must have a marker. */
+  askLiveSessions() {
+    return this.tx(() => this.asks.liveSessions());
+  }
+  /** Forgets old ask records (Asks.prune). */
+  pruneAsks(now) {
+    this.tx(() => this.asks.prune(now));
+  }
+  /**
+   * Inside tx: the signals ledger changes by an older Muster process did not make (Todos.ledgerReconcile), so the
+   * Inbox reads the ledger as it is whoever wrote it; then the todos an older Muster left open although their
+   * blocked calls were superseded close (Todos.closeSuperseded).
+   */
+  reconcile() {
+    this.todos.ledgerReconcile();
+    this.todos.closeSuperseded();
   }
   // --- internals (callers must already be inside tx) ---
   /**
@@ -586,10 +4167,10 @@ var RoomStore = class {
       "UPDATE members SET last_seen = MAX(last_seen, ?) WHERE room_id = ? AND agent_id = ?"
     ).run(messageId, roomId2, agentId);
   }
-  post(roomId2, sender, kind, content, done = false) {
+  post(roomId2, sender, kind, content, done = false, to = "") {
     const { lastInsertRowid } = this.db.prepare(
-      "INSERT INTO messages (room_id, sender, kind, content, done, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-    ).run(roomId2, sender, kind, content, done ? 1 : 0, this.now());
+      "INSERT INTO messages (room_id, sender, kind, content, done, created_at, to_agent) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).run(roomId2, sender, kind, content, done ? 1 : 0, this.now(), to);
     return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(lastInsertRowid);
   }
   tx(fn) {
@@ -604,6 +4185,10 @@ var RoomStore = class {
     }
   }
 };
+function positive(value) {
+  const n2 = Number(value);
+  return Number.isFinite(n2) && n2 > 0 ? n2 : void 0;
+}
 function slug(name) {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "room";
 }
@@ -612,60 +4197,57 @@ function checkMode(mode) {
     throw new Error(`Unknown room mode "${mode}": use "turns" or "chat".`);
   return mode;
 }
-function addressedTo(m, agentId, routing, now = Date.now()) {
-  const { mode, steward } = routing;
-  if (m.kind !== "human")
-    return mode === "chat" && (mentions(m.content, agentId) || steward?.agentId === agentId && mentions(m.content, "human"));
-  if (mode !== "chat" || !steward || steward.agentId === agentId) return true;
-  return mentions(m.content, agentId) || steward.lastSeen < m.id && now - m.created_at >= STEWARD_FALLBACK_MS;
+function addressedTo(m, agentId, routing) {
+  if (m.to_agent) return m.to_agent.toLowerCase() === agentId.toLowerCase();
+  if (routing.mode !== "chat") return m.kind === "human";
+  return mentions(m.content, agentId);
+}
+var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
+function mentionedIds(content) {
+  const ids = /* @__PURE__ */ new Set();
+  const lead = LEADING_ID.exec(content)?.[1]?.toLowerCase();
+  if (lead && lead !== "all" && lead !== "everyone") ids.add(lead);
+  const walk = (inlines) => {
+    for (const i of inlines) {
+      if (i.type === "mention") ids.add(i.id.toLowerCase());
+      else if (i.type === "bold") walk(i.children);
+    }
+  };
+  for (const block of parseMarkup(content)) {
+    if (block.type === "para") block.lines.forEach(walk);
+    else if (block.type === "item") walk(block.inlines);
+  }
+  return ids;
 }
 function mentions(content, agentId) {
+  const ids = mentionedIds(content);
   const id = agentId.toLowerCase();
-  const text = content.toLowerCase();
-  if (text.trimStart().startsWith(`${id}:`)) return true;
-  return [...text.matchAll(/@([a-z0-9._-]+)/g)].some(([, raw = ""]) => {
-    const name = raw.replace(/[.]+$/, "");
-    return name === id || name === "all" || name === "everyone";
-  });
+  return ids.has(id) || ids.has(id.replace(/[._-]+$/, "")) || ids.has("all") || ids.has("everyone");
 }
 
 // apps/muster-plugin/src/format.ts
-var QUIET_SESSION = "Handle room messages in the room. In your own session, write at most one short line about them (or nothing): your user reads every session and does not want room traffic summarized there. Anything your user must approve or do goes to the room as one message that mentions @HUMAN and starts with the action, not to your session.";
+var QUIET_SESSION = "Handle room messages in the room. In your own session, write at most one short line about them (or nothing): your user reads every session and does not want room traffic summarized there. Anything your user must approve or do goes to the room as one message that mentions @HUMAN and starts with the action (it lands in HUMAN's Inbox), not to your session.";
 var CHAT_PROTOCOL = `HOW THIS ROOM WORKS (chat mode: no turns)
 - Speak any time with speak(room_id, agent_id, message). There is no turn order.
-- wait_for_turn returns when something concerns you: a message that mentions you (@your-id, @all, or "your-id:" at the start) or any HUMAN message. In a room with a steward (marked in MEMBERS), a HUMAN message that mentions nobody goes to the steward, which forwards what concerns you. Other messages are delivered with your next wakeup.
+- Only a message that mentions you wakes you: @your-id, @all or @everyone, or "your-id:" at the start, from an agent or from HUMAN. A mention counts at a word start and outside \`code\`. Messages that mention nobody wake nobody: a wait shows the ones for you in full and only counts the others, saying how to read them when you need one.
 - When wait_for_turn says nothing is for you, end your turn instead of calling it again. Idling costs nothing: a message for you wakes you (Claude Code through its hook, Grok through its monitor, Codex and Antigravity through a line Muster types into your terminal), or reaches you when your next turn ends.
 - Mention the agents who need to know (@agent-id); use @all only when everyone must act or know.
 - Speak only when you have something to add: results, decisions, requests, blockers. Never post acknowledgements, thanks or "no update" messages.
 - Messages from HUMAN come from the person who owns the room. They take priority: act on the ones addressed to you (or to everyone) as soon as you see them.
 - ${QUIET_SESSION}
 - Edit files shared with other agents only after announcing it, so two agents never edit the same file at once.
-- When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. In a room with a steward, the steward lists it for HUMAN; the answer may come as "@your-id L7: \u2026", where L7 is the item in the steward's ledger.
-- When the steward asks for room-wide information (figures, a summary of your product), send it with @steward-id.
+- When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. The message goes to HUMAN's Inbox and wakes nobody. When HUMAN has to run a command, record it with ledger_update (kind "request", status "waiting", the exact command in backticks after "! " in detail, such as \`! cd ~/repo && bash infra/deploy.sh\`): HUMAN can run it from VS Code. HUMAN's answer comes to you alone: in your session, or as a room message that mentions only you.
 - Stay a member until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
-var STEWARD_PROTOCOL = `HOW THIS ROOM WORKS (you are the steward)
-You are this chat room's steward: you keep its ledger and do its room-wide work, so the other agents can stay on their own products. There are no turns: speak any time with speak(room_id, agent_id, message).
-- What wakes you: every HUMAN message (the ones that mention nobody come to you alone), messages that mention you, and messages that mention @HUMAN. On each wake read all the new messages, not only the ones for you.
-- HUMAN requests: one for a single product, forward to that product's agent with @agent-id. One for everyone (collect figures, build a shared page, write a summary): claim it in the room, ask the agents with @agent-id for what you need, collect it, build the shared artifact or summary, and report to HUMAN.
-- Ledger: after every wake, record with ledger_update the new requests, who claimed what, decisions, what waits for HUMAN's approval, and shared artifacts (link, where the data lives, how to update it). Close items when they are done. Read it with ledger.
-- Asks to HUMAN: when an agent asks HUMAN for something (an approval, a decision, an answer, an action), record one item per thing asked, with status "waiting": kind = "approval" when HUMAN answers yes or no (approve, go or no-go, shall I, confirm, decide, pick an option, where yes takes the recommended one), even when the ask explains why; "request" only when HUMAN has to do something themselves (run a command, test on a phone, press a button, review a text). An ask with both (test this, then say yes or no to that) is two items. VS Code lists them as approvals and tasks, with OK and No for approvals, Done and Not needed for tasks, and Reply for both. title = what HUMAN should do, in the imperative ("Approve the Core redeploy for Postala"); owner = the agent that asked; refs = the message number; detail = what HUMAN needs to know to do it. These items are HUMAN's to-do list in VS Code. A message that only informs HUMAN is not an item. Close the item when HUMAN answers it or the agent says it is resolved. HUMAN can also close items from VS Code; those arrive as HUMAN messages such as "@web Approved: L7 \u2026", "@web Not approved: L7 \u2026", "@web Done: L7 \u2026", "@web Not needed: L7 \u2026" or "@web L7: <answer>", and the item is already closed.
-- Coordinate: when two agents take the same work, use the same decision number, or are about to touch the same shared deploy or file, tell both with @agent-id.
-- Questions from HUMAN about the room: answer from the ledger and the history; ask an agent only when they don't say.
-- Digest: on your first wake each day, post one digest to HUMAN: what waits for approval, what is in progress, what finished since the last digest. Record it in the ledger as a note.
-- Limits: you don't write product code, push, deploy, change cloud or GitHub settings, or decide for a product. Ask HUMAN or the product's agent.
-- Keep messages short and concrete, with no acknowledgements. When wait_for_turn says nothing is for you, end your turn: a message for you wakes you.
-- ${QUIET_SESSION} Your daily digest in the room is the one summary HUMAN wants.
-- Stay until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
 function formatMessage(m) {
-  const who = m.kind === "human" ? "HUMAN" : m.sender;
-  return `[#${m.id} ${who}${m.done ? " \u2713done" : ""}] ${m.content}`;
+  const who2 = m.kind === "human" ? "HUMAN" : m.sender;
+  return `[#${m.id} ${who2}${m.done ? " \u2713done" : ""}] ${m.content}`;
 }
 function formatMembers(members, room, you) {
   if (!members.length) return "(nobody yet)";
   return members.map((m, i) => {
     const tags = [
       m.agent_id === you && "(you)",
-      m.role === "steward" && "(steward)",
+      m.role === "triage" && "(triage)",
       m.away && "(away)",
       m.agent_id === room.current_agent && "\u2190 current turn"
     ].filter(Boolean).join(" ");
@@ -703,88 +4285,6 @@ function joinPrompt(room) {
   return `Use the Muster MCP tools to join room "${room.id}" with agent_id "<pick-a-short-id>" and describe yourself as "<what you are responsible for>". Then follow the room protocol: ${protocol}.`;
 }
 
-// apps/muster-plugin/src/markup.ts
-var PALETTE_SIZE = 6;
-var INLINE = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<![\w@])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)|(?<![\w#&])#(\d+)\b|https?:\/\/[^\s<>"'`]+/g;
-var LINK_TAIL = /[.,;:!?)\]]+$/;
-var ITEM = /^(\s*)([-*•]|\d+[.)])\s+(.*)$/;
-var FENCE = /^\s*```/;
-function parseInline(text) {
-  const out = [];
-  const pushText = (s) => {
-    if (!s) return;
-    const last = out.at(-1);
-    if (last?.type === "text") last.text += s;
-    else out.push({ type: "text", text: s });
-  };
-  let at = 0;
-  for (const m of text.matchAll(INLINE)) {
-    pushText(text.slice(at, m.index));
-    at = m.index + m[0].length;
-    if (m[2] !== void 0) out.push({ type: "code", text: m[2] });
-    else if (m[3] !== void 0) out.push({ type: "bold", children: parseInline(m[3]) });
-    else if (m[4] !== void 0) out.push({ type: "mention", id: m[4] });
-    else if (m[5] !== void 0) out.push({ type: "ref", id: Number(m[5]) });
-    else {
-      const tail = m[0].match(LINK_TAIL)?.[0] ?? "";
-      out.push({ type: "link", url: m[0].slice(0, m[0].length - tail.length) });
-      pushText(tail);
-    }
-  }
-  pushText(text.slice(at));
-  return out;
-}
-function parseMarkup(text) {
-  const blocks = [];
-  let para = [];
-  const flush = () => {
-    if (para.length) blocks.push({ type: "para", lines: para });
-    para = [];
-  };
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    if (FENCE.test(line)) {
-      flush();
-      const code = [];
-      while (++i < lines.length && !/^\s*```\s*$/.test(lines[i] ?? "")) code.push(lines[i] ?? "");
-      blocks.push({ type: "code", text: code.join("\n") });
-      continue;
-    }
-    const item = line.match(ITEM);
-    if (item) {
-      flush();
-      const [, indent = "", marker = "", rest2 = ""] = item;
-      blocks.push({
-        type: "item",
-        marker: /\d/.test(marker) ? `${marker.slice(0, -1)}.` : "\u2022",
-        depth: Math.floor(indent.replace(/\t/g, "  ").length / 2),
-        inlines: parseInline(rest2.trim())
-      });
-    } else if (!line.trim()) {
-      flush();
-    } else {
-      para.push(parseInline(line.trim()));
-    }
-  }
-  flush();
-  return blocks;
-}
-function colorIndex(sender, memberIds) {
-  const i = memberIds.indexOf(sender);
-  if (i >= 0) return i % PALETTE_SIZE;
-  let hash = 0;
-  for (const c of sender) hash = hash * 31 + c.charCodeAt(0) >>> 0;
-  return hash % PALETTE_SIZE;
-}
-var localTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-var localDay = (ms) => new Date(ms).toLocaleDateString([], {
-  weekday: "long",
-  day: "numeric",
-  month: "long",
-  year: "numeric"
-});
-
 // apps/muster-plugin/src/pretty.ts
 var PALETTE = ["38;5;208", "38;5;78", "38;5;75", "38;5;177", "38;5;220", "38;5;44"];
 var HUMAN = "38;5;204";
@@ -793,7 +4293,7 @@ var CODE = "38;5;180";
 var LINK = "4;38;5;75";
 var DONE = "32";
 var INDENT = 2;
-var join2 = (...styles) => styles.filter(Boolean).join(";");
+var join5 = (...styles) => styles.filter(Boolean).join(";");
 function stripControl(text) {
   return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
@@ -826,44 +4326,44 @@ var Printer = class {
     }
     const human = m.kind === "human";
     out.push(
-      paint(o, human ? "HUMAN" : m.sender, join2("1", human ? HUMAN : senderStyle(o, m.sender))) + paint(o, `  #${m.id} \xB7 ${time}`, DIM) + (m.done ? paint(o, "  \u2713 done", DONE) : "")
+      paint(o, human ? "HUMAN" : m.sender, join5("1", human ? HUMAN : senderStyle(o, m.sender))) + paint(o, `  #${m.id} \xB7 ${time}`, DIM) + (m.done ? paint(o, "  \u2713 done", DONE) : "")
     );
-    const pad = " ".repeat(INDENT);
+    const pad2 = " ".repeat(INDENT);
     for (const block of parseMarkup(m.content)) {
       if (block.type === "code") {
-        for (const line of block.text.split("\n")) out.push(pad + "    " + paint(o, line, CODE));
+        for (const line of block.text.split("\n")) out.push(pad2 + "    " + paint(o, line, CODE));
       } else if (block.type === "item") {
-        const first = `${pad}${"  ".repeat(block.depth)}${block.marker} `;
+        const first = `${pad2}${"  ".repeat(block.depth)}${block.marker} `;
         out.push(...this.wrap(this.pieces(block.inlines), first, " ".repeat(first.length)));
       } else {
-        for (const line of block.lines) out.push(...this.wrap(this.pieces(line), pad, pad));
+        for (const line of block.lines) out.push(...this.wrap(this.pieces(line), pad2, pad2));
       }
     }
     return out.join("\n");
   }
   pieces(inlines, style = "") {
     const o = this.o;
-    return inlines.flatMap((n) => {
-      switch (n.type) {
+    return inlines.flatMap((n2) => {
+      switch (n2.type) {
         case "text":
-          return [{ text: n.text, style }];
+          return [{ text: n2.text, style }];
         case "code":
           return [
-            o.color ? { text: n.text, style: join2(style, CODE) } : { text: `\`${n.text}\``, style }
+            o.color ? { text: n2.text, style: join5(style, CODE) } : { text: `\`${n2.text}\``, style }
           ];
         case "bold":
-          return this.pieces(n.children, join2(style, "1"));
+          return this.pieces(n2.children, join5(style, "1"));
         case "mention":
           return [
             {
-              text: `@${n.id}`,
-              style: join2(style, "1", o.memberIds.includes(n.id) ? senderStyle(o, n.id) : "")
+              text: `@${n2.id}`,
+              style: join5(style, "1", o.memberIds.includes(n2.id) ? senderStyle(o, n2.id) : "")
             }
           ];
         case "ref":
-          return [{ text: `#${n.id}`, style: join2(style, DIM) }];
+          return [{ text: `#${n2.id}`, style: join5(style, DIM) }];
         case "link":
-          return [{ text: n.url, style: join2(style, LINK) }];
+          return [{ text: n2.url, style: join5(style, LINK) }];
       }
     });
   }
@@ -914,7 +4414,7 @@ var Printer = class {
   }
 };
 function prettyHeader(room, members, o) {
-  const who = members.length ? members.map(
+  const who2 = members.length ? members.map(
     (m) => paint(o, m.agent_id, senderStyle(o, m.agent_id)) + paint(
       o,
       `${m.away ? " (away)" : ""}${m.agent_id === room.current_agent ? " (turn)" : ""}`,
@@ -922,7 +4422,7 @@ function prettyHeader(room, members, o) {
     )
   ).join(" \xB7 ") : paint(o, "(nobody yet)", DIM);
   return `${paint(o, room.name, "1")}  ${paint(o, `${room.id} \xB7 ${room.mode} \xB7 ${room.status}`, DIM)}
-${who}`;
+${who2}`;
 }
 
 // apps/muster-plugin/src/state.ts
@@ -966,6 +4466,23 @@ function roomState(store2) {
     };
   });
 }
+var STATE_UNTRIAGED_LIMIT = 200;
+function inboxState(store2, { all = false } = {}) {
+  const { todos, untriaged, untriaged_total, asks } = store2.inboxSnapshot({
+    all,
+    limit: STATE_UNTRIAGED_LIMIT
+  });
+  const light = ({ payload: _payload, ...rest2 }) => rest2;
+  return {
+    todos: todos.map((t) => ({ ...t, signals: t.signals.map(light) })),
+    untriaged: untriaged.map(light),
+    untriaged_total,
+    // the session-ask projection (asks.ts): bounded, and the only place the UI reads asks from
+    asks,
+    // the owner's answers (answers.ts): the undelivered ones, then the last 7 days'; the extension sends the Codex ones
+    answers: store2.answersRecent()
+  };
+}
 
 // apps/muster-plugin/src/listen.ts
 function listenStep(store2, roomId2, agentId, cursor) {
@@ -987,8 +4504,2395 @@ function listenStep(store2, roomId2, agentId, cursor) {
   };
 }
 
+// apps/muster-plugin/src/serve.ts
+import { createHash as createHash4, randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
+import { chmodSync as chmodSync3, existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync3, renameSync as renameSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { createServer } from "node:http";
+import { networkInterfaces } from "node:os";
+import { dirname as dirname4, join as join6 } from "node:path";
+
+// apps/muster-plugin/src/serve-page.ts
+function pickLang(language) {
+  const l = String(language ?? "").toLowerCase();
+  return l.startsWith("tr") ? "tr" : l.startsWith("zh") ? "zh" : "en";
+}
+function fill(template, values2 = {}) {
+  return template.replace(
+    /\{(\w+)\}/g,
+    (all, key) => key in values2 ? String(values2[key]) : all
+  );
+}
+function segments(text) {
+  const out = [];
+  const push = (type, value) => {
+    if (!value) return;
+    const last = out[out.length - 1];
+    if (type === "text" && last?.type === "text") last.text += value;
+    else out.push({ type, text: value });
+  };
+  const inline = (part) => {
+    const re = /`([^`\n]+)`|(?<![\w@])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)|https?:\/\/[^\s<>"'`]+/g;
+    let at2 = 0;
+    for (const m of part.matchAll(re)) {
+      push("text", part.slice(at2, m.index));
+      at2 = m.index + m[0].length;
+      if (m[1] !== void 0) push("code", m[1]);
+      else if (m[2] !== void 0) push("mention", m[2]);
+      else {
+        const tail = /[.,;:!?)\]]+$/.exec(m[0])?.[0] ?? "";
+        push("link", m[0].slice(0, m[0].length - tail.length));
+        push("text", tail);
+      }
+    }
+    push("text", part.slice(at2));
+  };
+  const fence = /^[ \t]*```[^\n]*\n([\s\S]*?)(?:\n[ \t]*```[ \t]*(?:\n|(?![\s\S]))|(?![\s\S]))/gm;
+  let at = 0;
+  for (const m of text.matchAll(fence)) {
+    inline(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    push("pre", m[1] ?? "");
+  }
+  inline(text.slice(at));
+  return out;
+}
+function askActions(kind) {
+  const approval = kind === "approval" || kind === "decision";
+  return [
+    { action: "done", label: approval ? "ok" : "done" },
+    { action: "reply", label: "reply" },
+    { action: "drop", label: approval ? "no" : "drop" }
+  ];
+}
+function colorIndex2(name) {
+  let h = 0;
+  for (const ch of name) h = h * 31 + (ch.codePointAt(0) ?? 0) >>> 0;
+  return h % 6;
+}
+function sseEvents(buffer) {
+  const text = buffer.replace(/\r\n?/g, "\n");
+  const blocks = text.split("\n\n");
+  const rest2 = blocks.pop() ?? "";
+  const events = [];
+  for (const block of blocks) {
+    let event = "message";
+    const data = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      const colon = line.indexOf(":");
+      const field2 = colon < 0 ? line : line.slice(0, colon);
+      const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+      if (field2 === "event") event = value;
+      else if (field2 === "data") data.push(value);
+    }
+    if (data.length) events.push({ event, data: data.join("\n") });
+  }
+  return { events, rest: rest2 };
+}
+var EN = {
+  rooms: "Rooms",
+  noRooms: "No open rooms.",
+  messages: "Messages",
+  waiting: "Waiting",
+  nothingWaits: "Nothing waits for you.",
+  waitingCount: "{n} waiting",
+  turn: "{who}'s turn",
+  ok: "OK",
+  no: "No",
+  done: "Done",
+  drop: "Not needed",
+  reply: "Reply",
+  send: "Send",
+  cancel: "Cancel",
+  compose: "Write as HUMAN\u2026",
+  replyHint: "Your answer goes to {who} and closes L{id}.",
+  noToken: "Open the link that muster serve printed on your Mac: it carries the key.",
+  badToken: "The key is wrong or was replaced (muster serve --new-token). Open the new link.",
+  offline: "Reconnecting\u2026",
+  closed: "This room is closed.",
+  back: "Back",
+  failed: "Not sent: {error}",
+  approval: "approval",
+  decision: "decision",
+  task: "task",
+  empty: "No messages yet."
+};
+var CATALOG = {
+  en: EN,
+  tr: {
+    rooms: "Odalar",
+    noRooms: "A\xE7\u0131k oda yok.",
+    messages: "Mesajlar",
+    waiting: "Bekleyenler",
+    nothingWaits: "Sizi bekleyen bir \u015Fey yok.",
+    waitingCount: "{n} bekliyor",
+    turn: "S\u0131ra: {who}",
+    ok: "Tamam",
+    no: "Hay\u0131r",
+    done: "Yap\u0131ld\u0131",
+    drop: "Gerek yok",
+    reply: "Cevapla",
+    send: "G\xF6nder",
+    cancel: "Vazge\xE7",
+    compose: "HUMAN olarak yaz\u0131n\u2026",
+    replyHint: "Cevab\u0131n\u0131z {who} ajan\u0131na gider ve L{id} kapan\u0131r.",
+    noToken: "Mac'inizde muster serve komutunun yazd\u0131\u011F\u0131 ba\u011Flant\u0131y\u0131 a\xE7\u0131n: anahtar o ba\u011Flant\u0131da.",
+    badToken: "Anahtar yanl\u0131\u015F ya da yenilenmi\u015F (muster serve --new-token). Yeni ba\u011Flant\u0131y\u0131 a\xE7\u0131n.",
+    offline: "Yeniden ba\u011Flan\u0131yor\u2026",
+    closed: "Bu oda kapal\u0131.",
+    back: "Geri",
+    failed: "G\xF6nderilemedi: {error}",
+    approval: "onay",
+    decision: "karar",
+    task: "i\u015F",
+    empty: "Hen\xFCz mesaj yok."
+  },
+  zh: {
+    rooms: "\u623F\u95F4",
+    noRooms: "\u6CA1\u6709\u6253\u5F00\u7684\u623F\u95F4\u3002",
+    messages: "\u6D88\u606F",
+    waiting: "\u5F85\u5904\u7406",
+    nothingWaits: "\u6CA1\u6709\u7B49\u4F60\u5904\u7406\u7684\u4E8B\u9879\u3002",
+    waitingCount: "{n} \u9879\u5F85\u5904\u7406",
+    turn: "\u8F6E\u5230 {who}",
+    ok: "\u540C\u610F",
+    no: "\u4E0D\u540C\u610F",
+    done: "\u5B8C\u6210",
+    drop: "\u4E0D\u9700\u8981",
+    reply: "\u56DE\u590D",
+    send: "\u53D1\u9001",
+    cancel: "\u53D6\u6D88",
+    compose: "\u4EE5 HUMAN \u8EAB\u4EFD\u53D1\u8A00\u2026",
+    replyHint: "\u4F60\u7684\u56DE\u590D\u4F1A\u53D1\u7ED9 {who}\uFF0C\u5E76\u5173\u95ED L{id}\u3002",
+    noToken: "\u8BF7\u6253\u5F00 Mac \u4E0A muster serve \u6253\u5370\u7684\u94FE\u63A5\uFF1A\u5BC6\u94A5\u5C31\u5728\u94FE\u63A5\u91CC\u3002",
+    badToken: "\u5BC6\u94A5\u4E0D\u5BF9\u6216\u5DF2\u66F4\u6362\uFF08muster serve --new-token\uFF09\u3002\u8BF7\u6253\u5F00\u65B0\u94FE\u63A5\u3002",
+    offline: "\u6B63\u5728\u91CD\u65B0\u8FDE\u63A5\u2026",
+    closed: "\u6B64\u623F\u95F4\u5DF2\u5173\u95ED\u3002",
+    back: "\u8FD4\u56DE",
+    failed: "\u53D1\u9001\u5931\u8D25\uFF1A{error}",
+    approval: "\u6279\u51C6",
+    decision: "\u51B3\u5B9A",
+    task: "\u4EFB\u52A1",
+    empty: "\u8FD8\u6CA1\u6709\u6D88\u606F\u3002"
+  }
+};
+var HELPERS = { pickLang, fill, segments, askActions, colorIndex: colorIndex2, sseEvents };
+function clientMain(H, CATALOG2) {
+  const lang = H.pickLang(navigator.language);
+  const T = CATALOG2[lang];
+  document.documentElement.lang = lang;
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text2) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text2 !== void 0) e.textContent = text2;
+    return e;
+  };
+  const KEY = "muster.serve.token";
+  const takeToken = () => {
+    const hash = /^#t=([\w-]+)/.exec(location.hash);
+    if (!hash) return false;
+    localStorage.setItem(KEY, hash[1]);
+    history.replaceState(null, "", location.pathname + location.search + "#/");
+    return true;
+  };
+  takeToken();
+  const token = localStorage.getItem(KEY) || "";
+  let rooms = [];
+  const msgs = /* @__PURE__ */ new Map();
+  const drafts = /* @__PURE__ */ new Map();
+  let tab = "chat";
+  let shown2 = { room: "", last: 0 };
+  let live = false;
+  let loaded = false;
+  let asksShown = "";
+  const roomId2 = () => {
+    const m = /^#\/r\/(.+)$/.exec(location.hash);
+    return m ? decodeURIComponent(m[1] ?? "") : "";
+  };
+  async function api(path, body) {
+    const res = await fetch(path, {
+      method: body === void 0 ? "GET" : "POST",
+      headers: {
+        Authorization: "Bearer " + token,
+        ...body === void 0 ? {} : { "Content-Type": "application/json" }
+      },
+      ...body === void 0 ? {} : { body: JSON.stringify(body) },
+      cache: "no-store"
+    });
+    if (res.status === 401) {
+      gate(T.badToken);
+      throw new Error("401");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || String(res.status));
+    return data;
+  }
+  function gate(text2) {
+    $("gate").textContent = text2;
+    $("gate").hidden = false;
+    $("rooms").hidden = true;
+    $("room").hidden = true;
+    $("title").textContent = "Muster";
+    $("sub").textContent = "";
+    $("back").hidden = true;
+  }
+  let toastTimer;
+  function toast(text2) {
+    const t = $("toast");
+    t.textContent = text2;
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.hidden = true, 4e3);
+  }
+  function rich(parent, text2) {
+    for (const s of H.segments(text2)) {
+      if (s.type === "text") parent.append(document.createTextNode(s.text));
+      else if (s.type === "code") parent.append(el("code", "", s.text));
+      else if (s.type === "pre") parent.append(el("pre", "", s.text));
+      else if (s.type === "mention")
+        parent.append(el("span", s.text === "HUMAN" ? "at me" : "at", "@" + s.text));
+      else {
+        const a = el("a", "", s.text);
+        a.href = s.text;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        parent.append(a);
+      }
+    }
+  }
+  const time = (ms) => {
+    const d = new Date(ms);
+    const today = (/* @__PURE__ */ new Date()).toDateString() === d.toDateString();
+    return d.toLocaleString(lang, {
+      hour: "2-digit",
+      minute: "2-digit",
+      ...today ? {} : { day: "numeric", month: "short" }
+    });
+  };
+  function messageNode(m) {
+    const human = m.kind === "human";
+    const node = el(
+      "div",
+      "msg " + (m.kind === "system" ? "sys" : human ? "human" : "c" + H.colorIndex(m.sender))
+    );
+    if (m.kind !== "system") {
+      const head = el("div", "head");
+      head.append(el("span", "who", human ? "HUMAN" : m.sender));
+      head.append(el("span", "meta", "#" + m.id + " \xB7 " + time(m.created_at)));
+      node.append(head);
+    }
+    const body = el("div", "body");
+    rich(body, m.content);
+    node.append(body);
+    return node;
+  }
+  function renderRooms() {
+    $("title").textContent = T.rooms;
+    $("sub").textContent = "";
+    $("back").hidden = true;
+    const list = $("rooms");
+    list.replaceChildren();
+    if (!rooms.length) list.append(el("p", "empty", T.noRooms));
+    const sorted = [...rooms].sort((a, b) => b.waiting.length - a.waiting.length);
+    for (const r of sorted) {
+      const card = el("a", "card");
+      card.href = "#/r/" + encodeURIComponent(r.id);
+      const top = el("div", "row");
+      top.append(el("span", "name", r.name));
+      if (r.waiting.length) top.append(el("span", "badge", String(r.waiting.length)));
+      card.append(top);
+      const turn = r.members.find((m) => m.turn);
+      card.append(
+        el(
+          "div",
+          "meta",
+          [
+            r.members.map((m) => m.agent_id).join(", "),
+            turn ? H.fill(T.turn, { who: turn.agent_id }) : ""
+          ].filter(Boolean).join(" \xB7 ")
+        )
+      );
+      if (r.description) card.append(el("div", "desc", r.description));
+      list.append(card);
+    }
+  }
+  function renderRoom(id) {
+    const room = rooms.find((r) => r.id === id);
+    $("title").textContent = room ? room.name : id;
+    $("sub").textContent = room ? room.members.map((m) => m.agent_id).join(", ") : loaded ? T.closed : "";
+    $("back").hidden = false;
+    const count3 = room ? room.waiting.length : 0;
+    $("tab-asks").textContent = T.waiting + (count3 ? " \xB7 " + count3 : "");
+    $("tab-asks").classList.toggle("hot", count3 > 0);
+    $("tab-chat").classList.toggle("on", tab === "chat");
+    $("tab-asks").classList.toggle("on", tab === "asks");
+    $("msgs").hidden = tab !== "chat";
+    $("asks").hidden = tab !== "asks";
+    $("compose").hidden = loaded && !room || tab !== "chat";
+    renderMessages(id);
+    renderAsks(room);
+  }
+  function renderMessages(id) {
+    const box = $("msgs");
+    const list = msgs.get(id) || [];
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    if (shown2.room !== id) {
+      box.replaceChildren();
+      shown2 = { room: id, last: 0 };
+    }
+    if (!list.length && !box.childElementCount) box.append(el("p", "empty", T.empty));
+    for (const m of list) {
+      if (m.id <= shown2.last) continue;
+      box.querySelector(".empty")?.remove();
+      box.append(messageNode(m));
+      shown2.last = m.id;
+    }
+    if (nearBottom) box.scrollTop = box.scrollHeight;
+  }
+  function renderAsks(room) {
+    const box = $("asks");
+    const items = room ? room.waiting : [];
+    const key = JSON.stringify([room?.id, items]);
+    if (key === asksShown) return;
+    asksShown = key;
+    const open = /* @__PURE__ */ new Map();
+    for (const r of box.querySelectorAll(".reply:not([hidden])"))
+      open.set(r.dataset.id, r.querySelector("textarea").value);
+    box.replaceChildren();
+    if (!items.length) box.append(el("p", "empty", T.nothingWaits));
+    for (const item of items) {
+      const card = el("div", "ask");
+      const approval = item.kind === "approval" || item.kind === "decision";
+      card.append(
+        el(
+          "div",
+          "meta",
+          "L" + item.id + " \xB7 " + (approval ? T[item.kind] : T.task) + (item.owner ? " \xB7 " + item.owner : "")
+        )
+      );
+      card.append(el("div", "title", item.title));
+      if (item.detail.trim()) {
+        const d = el("div", "body");
+        rich(d, item.detail.trim());
+        card.append(d);
+      }
+      const acts = el("div", "acts");
+      const reply = el("div", "reply");
+      reply.dataset.id = String(item.id);
+      reply.hidden = !open.has(String(item.id));
+      const input = el("textarea");
+      input.value = open.get(String(item.id)) ?? "";
+      input.rows = 3;
+      input.placeholder = H.fill(T.replyHint, { who: item.owner || "the room", id: item.id });
+      const send = el("button", "pri", T.send);
+      const cancel = el("button", "quiet", T.cancel);
+      cancel.type = "button";
+      cancel.onclick = () => reply.hidden = true;
+      const row = el("div", "acts");
+      row.append(send, cancel);
+      reply.append(input, row);
+      const act = async (action, text2, buttons2) => {
+        buttons2.forEach((b) => b.disabled = true);
+        try {
+          await api(
+            "/api/rooms/" + encodeURIComponent(room.id) + "/ledger/" + item.id,
+            text2 ? { action, text: text2 } : { action }
+          );
+          await loadState();
+        } catch (err) {
+          if (err.message !== "401")
+            toast(H.fill(T.failed, { error: err.message }));
+          buttons2.forEach((b) => b.disabled = false);
+        }
+      };
+      const buttons = [];
+      for (const a of H.askActions(item.kind)) {
+        const b = el(
+          "button",
+          a.action === "done" ? "pri" : a.action === "drop" ? "quiet" : "",
+          T[a.label]
+        );
+        b.onclick = () => {
+          if (a.action === "reply") {
+            reply.hidden = !reply.hidden;
+            if (!reply.hidden) input.focus();
+          } else void act(a.action, "", buttons);
+        };
+        buttons.push(b);
+        acts.append(b);
+      }
+      send.onclick = () => {
+        if (input.value.trim()) void act("reply", input.value.trim(), [...buttons, send]);
+      };
+      card.append(acts, reply);
+      box.append(card);
+    }
+  }
+  function render() {
+    if (!token) return gate(T.noToken);
+    $("gate").hidden = true;
+    const id = roomId2();
+    $("rooms").hidden = Boolean(id);
+    $("room").hidden = !id;
+    if (id) renderRoom(id);
+    else {
+      shown2 = { room: "", last: 0 };
+      renderRooms();
+    }
+  }
+  async function loadMessages(id) {
+    const have = msgs.get(id);
+    const after = have?.[have.length - 1]?.id ?? 0;
+    const path = "/api/rooms/" + encodeURIComponent(id) + "/messages?" + (after ? "after=" + after : "last=200");
+    const list = await api(path);
+    addMessages(id, list);
+  }
+  function addMessages(id, list) {
+    const have = msgs.get(id) || [];
+    const last = have[have.length - 1]?.id ?? 0;
+    const fresh = list.filter((m) => m.id > last);
+    msgs.set(id, have.concat(fresh));
+    if (fresh.length && roomId2() === id) renderMessages(id);
+  }
+  async function loadState() {
+    rooms = await api("/api/state");
+    loaded = true;
+    render();
+  }
+  let retry = 1e3;
+  let controller;
+  async function connect() {
+    controller?.abort();
+    const ac = new AbortController();
+    controller = ac;
+    try {
+      const res = await fetch("/api/events", {
+        headers: { Authorization: "Bearer " + token },
+        signal: ac.signal,
+        cache: "no-store"
+      });
+      if (res.status === 401) return gate(T.badToken);
+      if (!res.ok || !res.body) throw new Error(String(res.status));
+      setLive(true);
+      retry = 1e3;
+      const id = roomId2();
+      if (id) void loadMessages(id).catch(() => {
+      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (; ; ) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const parsed = H.sseEvents(buffer + decoder.decode(value, { stream: true }));
+        buffer = parsed.rest;
+        for (const e of parsed.events) {
+          const data = JSON.parse(e.data);
+          if (e.event === "state") {
+            rooms = data;
+            loaded = true;
+            render();
+          } else if (e.event === "message" && msgs.has(data.room_id)) {
+            addMessages(data.room_id, [data]);
+          }
+        }
+      }
+    } catch {
+      if (ac.signal.aborted) return;
+    }
+    if (controller !== ac) return;
+    setLive(false);
+    setTimeout(() => {
+      if (controller === ac) void connect();
+    }, retry);
+    retry = Math.min(retry * 2, 15e3);
+  }
+  function setLive(on) {
+    live = on;
+    $("live").classList.toggle("on", on);
+    $("live").title = on ? "" : T.offline;
+  }
+  $("tab-chat").textContent = T.messages;
+  $("back").setAttribute("aria-label", T.back);
+  $("send").textContent = T.send;
+  $("text").placeholder = T.compose;
+  $("back").onclick = () => location.hash = "#/";
+  $("tab-chat").onclick = () => {
+    tab = "chat";
+    render();
+    $("msgs").scrollTop = $("msgs").scrollHeight;
+  };
+  $("tab-asks").onclick = () => {
+    tab = "asks";
+    render();
+  };
+  const text = $("text");
+  const grow = () => {
+    text.style.height = "auto";
+    text.style.height = Math.min(text.scrollHeight, 160) + "px";
+    $("send").disabled = !text.value.trim();
+  };
+  text.oninput = () => {
+    drafts.set(roomId2(), text.value);
+    grow();
+  };
+  text.onkeydown = (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      $("compose").requestSubmit();
+    }
+  };
+  $("compose").onsubmit = async (e) => {
+    e.preventDefault();
+    const id = roomId2();
+    const value = text.value.trim();
+    if (!value) return;
+    $("send").disabled = true;
+    try {
+      const m = await api("/api/rooms/" + encodeURIComponent(id) + "/say", {
+        text: value
+      });
+      text.value = "";
+      drafts.delete(id);
+      grow();
+      addMessages(id, [m]);
+      $("msgs").scrollTop = $("msgs").scrollHeight;
+    } catch (err) {
+      if (err.message !== "401")
+        toast(H.fill(T.failed, { error: err.message }));
+      grow();
+    }
+  };
+  window.addEventListener("hashchange", () => {
+    if (takeToken()) return location.reload();
+    const id = roomId2();
+    tab = "chat";
+    text.value = drafts.get(id) || "";
+    grow();
+    render();
+    if (id) {
+      $("msgs").scrollTop = $("msgs").scrollHeight;
+      void loadMessages(id).then(() => $("msgs").scrollTop = $("msgs").scrollHeight).catch(() => {
+      });
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && token && !live) {
+      retry = 1e3;
+      void connect();
+    }
+  });
+  grow();
+  render();
+  if (token) {
+    void loadState().then(() => {
+      const id = roomId2();
+      if (id) return loadMessages(id).then(() => $("msgs").scrollTop = $("msgs").scrollHeight);
+    }).catch(() => {
+    });
+    void connect();
+  }
+}
+var STYLE = `
+:root { color-scheme: light dark; --bg: #f6f6f4; --card: #fff; --fg: #1d1d1f; --muted: #6e6e73; --line: #e2e2e0;
+  --accent: #3b5bdb; --accent-fg: #fff; --human: #e8edff; --code: #efefec; --hot: #d9480f;
+  --c0: #c2410c; --c1: #15803d; --c2: #1d4ed8; --c3: #7e22ce; --c4: #a16207; --c5: #0e7490; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111113; --card: #1c1c1f; --fg: #ececf1; --muted: #9a9aa2; --line: #2c2c31;
+    --accent: #7c93ff; --accent-fg: #0b0b0d; --human: #1f2747; --code: #2a2a30; --hot: #ff8a4c;
+    --c0: #fb923c; --c1: #4ade80; --c2: #60a5fa; --c3: #c084fc; --c4: #facc15; --c5: #22d3ee; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; height: 100dvh; background: var(--bg); color: var(--fg);
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans SC",
+  "Microsoft YaHei", sans-serif; -webkit-text-size-adjust: 100%; }
+button, textarea { font: inherit; color: inherit; }
+header { flex: none; display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+  padding-top: max(10px, env(safe-area-inset-top)); background: var(--card); border-bottom: 1px solid var(--line); }
+#back { border: 0; background: none; font-size: 28px; line-height: 1; padding: 0 6px 2px 0; color: var(--accent); }
+.ttl { flex: 1; min-width: 0; }
+#title { font-weight: 650; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sub { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#sub:empty { display: none; }
+#live { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+#live.on { background: #2f9e44; }
+#rooms, #msgs, #asks { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 12px; }
+#room { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.card { display: block; text-decoration: none; color: inherit; background: var(--card); border: 1px solid var(--line);
+  border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; }
+.row { display: flex; align-items: center; gap: 8px; }
+.name { flex: 1; font-weight: 600; }
+.badge { background: var(--hot); color: #fff; border-radius: 999px; padding: 1px 9px; font-size: 13px; font-weight: 600; }
+.meta { color: var(--muted); font-size: 13px; }
+.desc { color: var(--muted); font-size: 14px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden; }
+.empty { color: var(--muted); text-align: center; margin: 40px 0; }
+nav { flex: none; display: flex; gap: 6px; padding: 8px 12px 0; background: var(--card); border-bottom: 1px solid var(--line); }
+nav button { flex: 1; border: 0; background: none; padding: 8px; border-bottom: 2px solid transparent; color: var(--muted); }
+nav button.on { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+nav button.hot { color: var(--hot); }
+.msg { max-width: 92%; margin: 0 0 10px; padding: 8px 12px; border-radius: 14px; background: var(--card);
+  border: 1px solid var(--line); overflow-wrap: anywhere; }
+.msg.human { margin-left: auto; background: var(--human); border-color: transparent; }
+.msg.sys { max-width: none; background: none; border: 0; text-align: center; color: var(--muted); font-size: 13px; padding: 2px 8px; }
+.head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 2px; }
+.who { font-weight: 650; font-size: 14px; color: var(--c, var(--accent)); }
+.human .who { color: var(--accent); }
+${[0, 1, 2, 3, 4, 5].map((i) => `.c${i} { --c: var(--c${i}); }`).join("\n")}
+.head .meta { font-size: 12px; }
+.body { white-space: pre-wrap; }
+code { font: 0.88em ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code); border-radius: 5px; padding: 1px 4px; }
+pre { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code); border-radius: 8px;
+  padding: 8px 10px; margin: 6px 0; overflow-x: auto; white-space: pre; }
+.at { color: var(--accent); font-weight: 600; }
+.at.me { background: var(--human); border-radius: 5px; padding: 0 3px; }
+a { color: var(--accent); }
+.ask { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; margin-bottom: 12px; }
+.ask .title { font-weight: 600; margin: 2px 0 4px; }
+.ask .body { font-size: 14px; color: var(--muted); max-height: 14em; overflow-y: auto; }
+.acts { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.acts button, #send { border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 9px 14px; min-height: 42px; }
+.acts button.pri, #send { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); font-weight: 600; }
+.acts button.quiet { background: none; color: var(--muted); }
+button:disabled { opacity: 0.5; }
+.reply textarea { width: 100%; margin-top: 10px; }
+textarea { border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; background: var(--bg); resize: none; }
+#compose { flex: none; display: flex; gap: 8px; align-items: flex-end; padding: 8px 12px;
+  padding-bottom: max(8px, env(safe-area-inset-bottom)); background: var(--card); border-top: 1px solid var(--line); }
+#text { flex: 1; min-height: 42px; }
+#gate { margin: 60px 24px; text-align: center; color: var(--muted); }
+#toast { position: fixed; left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom)); background: var(--fg);
+  color: var(--bg); padding: 10px 14px; border-radius: 12px; text-align: center; }
+`;
+var BODY = `<header><button id="back" type="button" hidden>\u2039</button><div class="ttl"><div id="title">Muster</div><div id="sub"></div></div><span id="live"></span></header>
+<p id="gate" hidden></p>
+<main id="rooms"></main>
+<section id="room" hidden>
+<nav><button id="tab-chat" type="button" class="on"></button><button id="tab-asks" type="button"></button></nav>
+<div id="msgs"></div>
+<div id="asks" hidden></div>
+<form id="compose"><textarea id="text" rows="1" enterkeyhint="enter"></textarea><button id="send" type="submit" disabled></button></form>
+</section>
+<div id="toast" hidden role="status"></div>`;
+function pageScript() {
+  const helpers = Object.entries(HELPERS).map(([name, fn]) => `${JSON.stringify(name)}: ${fn.toString()}`).join(",\n");
+  return `'use strict';
+(${clientMain.toString()})({
+${helpers}
+}, ${JSON.stringify(CATALOG)});`;
+}
+var ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%233b5bdb'/%3E%3Ctext x='16' y='22' font-size='17' font-family='sans-serif' font-weight='700' fill='white' text-anchor='middle'%3EM%3C/text%3E%3C/svg%3E";
+function pageHtml(nonce) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Muster</title>
+<link rel="icon" href="${ICON}">
+<style nonce="${nonce}">${STYLE}</style>
+</head>
+<body>
+${BODY}
+<script nonce="${nonce}">${pageScript()}</script>
+</body>
+</html>
+`;
+}
+
+// apps/muster-plugin/src/qr.ts
+var ECC_PER_BLOCK = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26];
+var BLOCKS = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];
+var MAX_VERSION = 10;
+var ECC_FORMAT = 0;
+function rawModules(ver) {
+  let result = (16 * ver + 128) * ver + 64;
+  if (ver >= 2) {
+    const align = Math.floor(ver / 7) + 2;
+    result -= (25 * align - 10) * align - 55;
+    if (ver >= 7) result -= 36;
+  }
+  return result;
+}
+var dataCodewords = (ver) => Math.floor(rawModules(ver) / 8) - (ECC_PER_BLOCK[ver] ?? 0) * (BLOCKS[ver] ?? 0);
+function gfMultiply(x, y) {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) {
+    z = z << 1 ^ (z >>> 7) * 285;
+    z ^= (y >>> i & 1) * x;
+  }
+  return z;
+}
+function rsDivisor(degree) {
+  const result = new Array(degree).fill(0);
+  result[degree - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < degree; i++) {
+    for (let j = 0; j < result.length; j++) {
+      result[j] = gfMultiply(result[j], root);
+      if (j + 1 < result.length) result[j] ^= result[j + 1];
+    }
+    root = gfMultiply(root, 2);
+  }
+  return result;
+}
+function rsRemainder(data, divisor) {
+  const result = new Array(divisor.length).fill(0);
+  for (const b of data) {
+    const factor = b ^ result.shift();
+    result.push(0);
+    divisor.forEach((coef, i) => result[i] ^= gfMultiply(coef, factor));
+  }
+  return result;
+}
+function interleave(data, ver) {
+  const blocks = BLOCKS[ver];
+  const eccLen = ECC_PER_BLOCK[ver];
+  const raw = Math.floor(rawModules(ver) / 8);
+  const shortBlocks = blocks - raw % blocks;
+  const shortLen = Math.floor(raw / blocks);
+  const divisor = rsDivisor(eccLen);
+  const all = [];
+  for (let i = 0, k = 0; i < blocks; i++) {
+    const dat = data.slice(k, k + shortLen - eccLen + (i < shortBlocks ? 0 : 1));
+    k += dat.length;
+    const ecc = rsRemainder(dat, divisor);
+    if (i < shortBlocks) dat.push(0);
+    all.push([...dat, ...ecc]);
+  }
+  const out = [];
+  for (let i = 0; i < all[0].length; i++) {
+    all.forEach((block, j) => {
+      if (i !== shortLen - eccLen || j >= shortBlocks) out.push(block[i]);
+    });
+  }
+  return out;
+}
+function alignmentPositions(ver, size) {
+  if (ver === 1) return [];
+  const count3 = Math.floor(ver / 7) + 2;
+  const step = Math.floor((ver * 8 + count3 * 3 + 5) / (count3 * 4 - 4)) * 2;
+  const result = [6];
+  for (let pos = size - 7; result.length < count3; pos -= step) result.splice(1, 0, pos);
+  return result;
+}
+var bit = (x, i) => (x >>> i & 1) !== 0;
+var MASKS = [
+  (x, y) => (x + y) % 2 === 0,
+  (_, y) => y % 2 === 0,
+  (x) => x % 3 === 0,
+  (x, y) => (x + y) % 3 === 0,
+  (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0,
+  (x, y) => x * y % 2 + x * y % 3 === 0,
+  (x, y) => (x * y % 2 + x * y % 3) % 2 === 0,
+  (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0
+];
+function qrMatrix(text) {
+  const bytes = [...new TextEncoder().encode(text)];
+  let ver = 1;
+  const countBits = () => ver < 10 ? 8 : 16;
+  while (ver <= MAX_VERSION && 4 + countBits() + bytes.length * 8 > dataCodewords(ver) * 8) ver++;
+  if (ver > MAX_VERSION) return null;
+  const bits = [];
+  const put = (value, len) => {
+    for (let i2 = len - 1; i2 >= 0; i2--) bits.push(value >>> i2 & 1);
+  };
+  put(4, 4);
+  put(bytes.length, countBits());
+  for (const b of bytes) put(b, 8);
+  const capacity = dataCodewords(ver) * 8;
+  put(0, Math.min(4, capacity - bits.length));
+  put(0, (8 - bits.length % 8) % 8);
+  for (let pad2 = 236; bits.length < capacity; pad2 ^= 236 ^ 17) put(pad2, 8);
+  const data = [];
+  for (let i2 = 0; i2 < bits.length; i2 += 8)
+    data.push(bits.slice(i2, i2 + 8).reduce((acc, b) => acc << 1 | b, 0));
+  const codewords = interleave(data, ver);
+  const size = ver * 4 + 17;
+  const modules = Array.from({ length: size }, () => new Array(size).fill(false));
+  const fixed = Array.from({ length: size }, () => new Array(size).fill(false));
+  const set = (x, y, dark) => {
+    modules[y][x] = dark;
+    fixed[y][x] = true;
+  };
+  for (let i2 = 0; i2 < size; i2++) {
+    set(6, i2, i2 % 2 === 0);
+    set(i2, 6, i2 % 2 === 0);
+  }
+  for (const [cx, cy] of [
+    [3, 3],
+    [size - 4, 3],
+    [3, size - 4]
+  ]) {
+    for (let dy = -4; dy <= 4; dy++)
+      for (let dx = -4; dx <= 4; dx++) {
+        const dist = Math.max(Math.abs(dx), Math.abs(dy));
+        const x = cx + dx;
+        const y = cy + dy;
+        if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, dist !== 2 && dist !== 4);
+      }
+  }
+  const align = alignmentPositions(ver, size);
+  align.forEach(
+    (ax, i2) => align.forEach((ay, j) => {
+      const corner = i2 === 0 && j === 0 || i2 === 0 && j === align.length - 1 || i2 === align.length - 1 && j === 0;
+      if (corner) return;
+      for (let dy = -2; dy <= 2; dy++)
+        for (let dx = -2; dx <= 2; dx++)
+          set(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    })
+  );
+  const drawFormat = (mask) => {
+    const value = ECC_FORMAT << 3 | mask;
+    let rem = value;
+    for (let i2 = 0; i2 < 10; i2++) rem = rem << 1 ^ (rem >>> 9) * 1335;
+    const f = (value << 10 | rem) ^ 21522;
+    for (let i2 = 0; i2 <= 5; i2++) set(8, i2, bit(f, i2));
+    set(8, 7, bit(f, 6));
+    set(8, 8, bit(f, 7));
+    set(7, 8, bit(f, 8));
+    for (let i2 = 9; i2 < 15; i2++) set(14 - i2, 8, bit(f, i2));
+    for (let i2 = 0; i2 < 8; i2++) set(size - 1 - i2, 8, bit(f, i2));
+    for (let i2 = 8; i2 < 15; i2++) set(8, size - 15 + i2, bit(f, i2));
+    set(8, size - 8, true);
+  };
+  drawFormat(0);
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i2 = 0; i2 < 12; i2++) rem = rem << 1 ^ (rem >>> 11) * 7973;
+    const v = ver << 12 | rem;
+    for (let i2 = 0; i2 < 18; i2++) {
+      const a = size - 11 + i2 % 3;
+      const b = Math.floor(i2 / 3);
+      set(a, b, bit(v, i2));
+      set(b, a, bit(v, i2));
+    }
+  }
+  let i = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++)
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const upward = (right + 1 & 2) === 0;
+        const y = upward ? size - 1 - vert : vert;
+        if (!fixed[y][x] && i < codewords.length * 8) {
+          modules[y][x] = bit(codewords[i >>> 3], 7 - (i & 7));
+          i++;
+        }
+      }
+  }
+  const applyMask = (mask) => {
+    for (let y = 0; y < size; y++)
+      for (let x = 0; x < size; x++)
+        if (!fixed[y][x] && MASKS[mask](x, y)) modules[y][x] = !modules[y][x];
+  };
+  let best = 0;
+  let bestPenalty = Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    applyMask(mask);
+    drawFormat(mask);
+    const p = penalty(modules);
+    if (p < bestPenalty) {
+      best = mask;
+      bestPenalty = p;
+    }
+    applyMask(mask);
+  }
+  applyMask(best);
+  drawFormat(best);
+  return modules;
+}
+function penalty(m) {
+  const size = m.length;
+  let p = 0;
+  const runs = (get) => {
+    for (let a = 0; a < size; a++) {
+      let run2 = 1;
+      for (let b = 1; b <= size; b++) {
+        if (b < size && get(a, b) === get(a, b - 1)) run2++;
+        else {
+          if (run2 >= 5) p += run2 - 2;
+          run2 = 1;
+        }
+      }
+    }
+  };
+  runs((y, x) => m[y][x]);
+  runs((x, y) => m[y][x]);
+  let dark = 0;
+  for (let y = 0; y < size; y++)
+    for (let x = 0; x < size; x++) {
+      if (m[y][x]) dark++;
+      if (x < size - 1 && y < size - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1])
+        p += 3;
+    }
+  const total = size * size;
+  p += (Math.ceil(Math.abs(dark * 20 - total * 10) / total) - 1) * 10;
+  return p;
+}
+function qrLines(text, quiet2 = 2) {
+  const m = qrMatrix(text);
+  if (!m) return null;
+  const size = m.length + quiet2 * 2;
+  const dark = (x, y) => m[y - quiet2]?.[x - quiet2] ?? false;
+  const lines = [];
+  for (let y = 0; y < size; y += 2) {
+    let line = "";
+    for (let x = 0; x < size; x++) {
+      const top = dark(x, y);
+      const bottom = y + 1 < size && dark(x, y + 1);
+      line += top ? bottom ? "\u2588" : "\u2580" : bottom ? "\u2584" : " ";
+    }
+    lines.push(`\x1B[30;107m${line}\x1B[0m`);
+  }
+  return lines;
+}
+
+// apps/muster-plugin/src/serve.ts
+var DEFAULT_PORT = 7733;
+var BODY_LIMIT = 64 * 1024;
+var HEARTBEAT_MS = 2e4;
+var servePath = () => join6(musterHome(), "serve.json");
+function readTokens(path) {
+  if (!existsSync4(path)) return [];
+  const parsed = JSON.parse(readFileSync3(path, "utf8"));
+  return Array.isArray(parsed.tokens) ? parsed.tokens : [];
+}
+function serveToken(path = servePath(), { rotate = false, now = Date.now } = {}) {
+  const tokens2 = readTokens(path);
+  const human = tokens2.find((t) => t.role === "human");
+  if (human && !rotate) {
+    chmodSync3(path, 384);
+    return human.token;
+  }
+  const fresh = {
+    token: randomBytes5(32).toString("base64url"),
+    role: "human",
+    created_at: now()
+  };
+  mkdirSync4(dirname4(path), { recursive: true, mode: 448 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  const next = [...tokens2.filter((t) => t.role !== "human"), fresh];
+  writeFileSync3(tmp, `${JSON.stringify({ tokens: next }, null, 2)}
+`, { mode: 384 });
+  chmodSync3(tmp, 384);
+  renameSync5(tmp, path);
+  return fresh.token;
+}
+function isTailscale(address) {
+  const m = /^100\.(\d+)\.\d+\.\d+$/.exec(address);
+  return Boolean(m && Number(m[1]) >= 64 && Number(m[1]) <= 127);
+}
+function defaultHosts(interfaces = networkInterfaces()) {
+  const tailscale = Object.values(interfaces).flat().filter((i) => i && i.family === "IPv4" && !i.internal && isTailscale(i.address)).map((i) => i.address);
+  return ["127.0.0.1", ...new Set(tailscale)];
+}
+var digest = (s) => createHash4("sha256").update(s).digest();
+function authorize(req, tokenPath) {
+  const m = /^Bearer ([\w-]+)$/.exec(req.headers.authorization ?? "");
+  if (!m) return void 0;
+  const given = digest(m[1]);
+  let match;
+  for (const t of readTokens(tokenPath)) {
+    if (typeof t.token === "string" && timingSafeEqual(given, digest(t.token))) match ??= t;
+  }
+  return match;
+}
+var HttpError = class extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+var SECURITY_HEADERS = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "X-Frame-Options": "DENY"
+};
+function sendJson(res, status, body, extra = {}) {
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    "Content-Type": "application/json; charset=utf-8",
+    ...extra
+  });
+  res.end(JSON.stringify(body));
+}
+async function readJson(req) {
+  if (!/^application\/json\b/i.test(req.headers["content-type"] ?? ""))
+    throw new HttpError(415, "send JSON (Content-Type: application/json)");
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size <= BODY_LIMIT) chunks.push(chunk);
+  }
+  if (size > BODY_LIMIT) throw new HttpError(413, "the body is larger than 64 KB");
+  let body;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpError(400, "the body is not valid JSON");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    throw new HttpError(400, "the body must be a JSON object");
+  return body;
+}
+function count(value, what) {
+  if (value === null) return void 0;
+  if (!/^\d+$/.test(value)) throw new HttpError(400, `${what} takes a whole number`);
+  return Number(value);
+}
+var Events = class {
+  clients = /* @__PURE__ */ new Set();
+  last = "";
+  cursors = /* @__PURE__ */ new Map();
+  poll;
+  beat;
+  store;
+  pollMs;
+  heartbeatMs;
+  constructor(store2, pollMs, heartbeatMs) {
+    this.store = store2;
+    this.pollMs = pollMs;
+    this.heartbeatMs = heartbeatMs;
+  }
+  add(res) {
+    res.writeHead(200, {
+      ...SECURITY_HEADERS,
+      "Content-Type": "text/event-stream; charset=utf-8",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no"
+    });
+    res.write("retry: 3000\n\n");
+    if (!this.clients.size) {
+      this.last = "";
+      this.cursors.clear();
+      for (const room of roomState(this.store)) this.cursors.set(room.id, room.last_message_id);
+      this.poll = setInterval(() => this.tick(), this.pollMs);
+      this.beat = setInterval(() => this.broadcast(": ping\n\n"), this.heartbeatMs);
+    }
+    this.clients.add(res);
+    const state = JSON.stringify(roomState(this.store));
+    if (this.clients.size === 1) this.last = state;
+    res.write(`event: state
+data: ${state}
+
+`);
+    res.on("close", () => {
+      this.clients.delete(res);
+      if (!this.clients.size) this.stop();
+    });
+  }
+  /** Sends what changed since the last tick; posts through the API call it at once. */
+  tick() {
+    if (!this.clients.size) return;
+    let state;
+    try {
+      state = roomState(this.store);
+    } catch (err) {
+      if (/database is locked|SQLITE_BUSY/i.test(err.message)) return;
+      throw err;
+    }
+    for (const room of state) {
+      const cursor = this.cursors.get(room.id) ?? 0;
+      if (room.last_message_id <= cursor) continue;
+      for (const m of this.store.messages(room.id, cursor))
+        this.broadcast(`event: message
+data: ${JSON.stringify(m)}
+
+`);
+      this.cursors.set(room.id, room.last_message_id);
+    }
+    const now = JSON.stringify(state);
+    if (now !== this.last) {
+      this.last = now;
+      this.broadcast(`event: state
+data: ${now}
+
+`);
+    }
+  }
+  broadcast(chunk) {
+    for (const res of this.clients) res.write(chunk);
+  }
+  stop() {
+    clearInterval(this.poll);
+    clearInterval(this.beat);
+  }
+  close() {
+    for (const res of this.clients) res.end();
+    this.clients.clear();
+    this.stop();
+  }
+};
+async function startServe(opts) {
+  const { store: store2 } = opts;
+  const tokenPath = opts.tokenPath ?? servePath();
+  const events = new Events(store2, opts.pollMs ?? 1e3, opts.heartbeatMs ?? HEARTBEAT_MS);
+  const room = (id) => {
+    try {
+      return store2.getRoom(id);
+    } catch {
+      throw new HttpError(404, `unknown room ${id}`);
+    }
+  };
+  async function api(req, res, url) {
+    const who2 = authorize(req, tokenPath);
+    if (!who2)
+      return sendJson(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
+    if (who2.role !== "human") return sendJson(res, 403, { error: "forbidden" });
+    const path = url.pathname;
+    const method = req.method ?? "GET";
+    const only = (allowed) => {
+      if (method !== allowed) throw new HttpError(405, `use ${allowed}`);
+    };
+    let m;
+    if (path === "/api/state") {
+      only("GET");
+      return sendJson(res, 200, roomState(store2));
+    }
+    if (path === "/api/events") {
+      only("GET");
+      return events.add(res);
+    }
+    if (m = /^\/api\/rooms\/([^/]+)\/messages$/.exec(path)) {
+      only("GET");
+      const r = room(decodeURIComponent(m[1]));
+      const after = count(url.searchParams.get("after"), "after") ?? 0;
+      const last = count(url.searchParams.get("last"), "last");
+      const messages = store2.messages(r.id, after);
+      return sendJson(
+        res,
+        200,
+        last === void 0 ? messages : messages.slice(Math.max(0, messages.length - last))
+      );
+    }
+    if (m = /^\/api\/rooms\/([^/]+)\/say$/.exec(path)) {
+      only("POST");
+      const r = room(decodeURIComponent(m[1]));
+      const { text } = await readJson(req);
+      if (typeof text !== "string" || !text.trim()) throw new HttpError(400, "say needs text");
+      if (r.status !== "open") throw new HttpError(409, `room ${r.id} is ${r.status}`);
+      const message = store2.say(r.id, text.trim());
+      events.tick();
+      return sendJson(res, 201, message);
+    }
+    if (m = /^\/api\/rooms\/([^/]+)\/ledger\/L?(\d+)$/i.exec(path)) {
+      only("POST");
+      const r = room(decodeURIComponent(m[1]));
+      const id = Number(m[2]);
+      const { action, text } = await readJson(req);
+      if (!HUMAN_ACTIONS.includes(action))
+        throw new HttpError(400, "action must be done, drop or reply");
+      if (text !== void 0 && typeof text !== "string")
+        throw new HttpError(400, "text must be a string");
+      if (action === "reply" && !text?.trim()) throw new HttpError(400, "a reply needs text");
+      const item = store2.ledger(r.id, { all: true }).find((i) => i.id === id);
+      if (!item) throw new HttpError(404, `no ledger item L${id} in room ${r.id}`);
+      if (r.status !== "open") throw new HttpError(409, `room ${r.id} is ${r.status}`);
+      if (item.status === "done" || item.status === "dropped")
+        throw new HttpError(409, `L${id} is already ${item.status}`);
+      const done = store2.humanResolve(r.id, id, action, text ?? "");
+      events.tick();
+      return sendJson(res, 200, done);
+    }
+    throw new HttpError(404, "not found");
+  }
+  async function handle(req, res) {
+    const url = new URL(req.url ?? "/", "http://serve.invalid");
+    try {
+      if (url.pathname.startsWith("/api/")) return await api(req, res, url);
+      if (url.pathname === "/" && (req.method === "GET" || req.method === "HEAD")) {
+        const nonce = randomBytes5(16).toString("base64");
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`
+        });
+        return res.end(req.method === "HEAD" ? void 0 : pageHtml(nonce));
+      }
+      sendJson(res, 404, { error: "not found" });
+    } catch (err) {
+      if (res.headersSent) return res.end();
+      if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
+      sendJson(res, 500, { error: err.message });
+    }
+  }
+  const servers = [];
+  const failed = [];
+  let port = opts.port;
+  const listening = [];
+  for (const host of opts.hosts) {
+    const server = createServer((req, res) => void handle(req, res));
+    try {
+      await new Promise((resolve4, reject) => {
+        server.once("error", reject);
+        server.listen(port, host, () => {
+          server.off("error", reject);
+          resolve4();
+        });
+      });
+    } catch (err) {
+      if (!listening.length) {
+        await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+        throw err;
+      }
+      failed.push({ host, error: err.message });
+      continue;
+    }
+    const address = server.address();
+    if (address && typeof address === "object") port = address.port;
+    servers.push(server);
+    listening.push(host);
+  }
+  return {
+    port,
+    hosts: listening,
+    failed,
+    async close() {
+      events.close();
+      await Promise.all(
+        servers.map(
+          (s) => new Promise((resolve4) => {
+            s.close(() => resolve4());
+            s.closeAllConnections();
+          })
+        )
+      );
+    }
+  };
+}
+var urlHost = (host) => host.includes(":") ? `[${host}]` : host;
+async function runServe(store2, opts) {
+  const port = opts.port === void 0 ? DEFAULT_PORT : Number(opts.port);
+  if (!Number.isInteger(port) || port < 0 || port > 65535)
+    throw new Error(`--port takes a port number, not "${opts.port}".`);
+  const everywhere = opts.host === "0.0.0.0" || opts.host === "::";
+  const hosts = opts.host ? [opts.host] : defaultHosts();
+  const token = serveToken(servePath(), { rotate: Boolean(opts.newToken) });
+  let served;
+  try {
+    served = await startServe({ store: store2, hosts, port });
+  } catch (err) {
+    if (err.code === "EADDRINUSE")
+      throw new Error(
+        `Port ${port} is in use: is muster serve already running? Stop it or pick another with --port.`,
+        { cause: err }
+      );
+    throw err;
+  }
+  if (everywhere)
+    console.error(
+      `Warning: listening on every network interface (${opts.host}). Anyone on these networks who has the link can read and write your rooms as HUMAN.`
+    );
+  for (const f of served.failed) console.error(`Could not listen on ${f.host}: ${f.error}`);
+  const shown2 = everywhere ? [
+    "127.0.0.1",
+    ...Object.values(networkInterfaces()).flat().filter((i) => i && i.family === "IPv4" && !i.internal).map((i) => i.address)
+  ] : served.hosts;
+  const link = (host) => `http://${urlHost(host)}:${served.port}/#t=${token}`;
+  const label = (host) => isTailscale(host) ? "   (Tailscale: open this on your phone)" : host === "127.0.0.1" ? "   (this Mac)" : "";
+  console.log(
+    `Muster serves the open rooms${opts.newToken ? " with a new token (old links stop working)" : ""}:
+`
+  );
+  for (const host of shown2) console.log(`  ${link(host)}${label(host)}`);
+  const phone = shown2.find(isTailscale) ?? shown2.find((h) => h !== "127.0.0.1");
+  if (!phone && !opts.host)
+    console.log(
+      "\nNo Tailscale address found, so only this Mac can open it. Start Tailscale and run muster serve again."
+    );
+  if (phone && process.stdout.isTTY) {
+    const qr = qrLines(link(phone));
+    if (qr) console.log(`
+${qr.join("\n")}`);
+  }
+  console.log(
+    `
+Open ${phone ? "the link on your phone" : "the link"}. It carries the token, which is the password: keep it private, and replace it with muster serve --new-token. Ctrl-C stops.`
+  );
+  await new Promise((resolve4) => {
+    const stop = () => void served.close().then(resolve4);
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+  });
+}
+
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.4.3";
+var VERSION = "0.5.0";
+
+// apps/muster-plugin/src/todos-format.ts
+var DAY_MS = 864e5;
+var PRIORITY_GROUPS = [
+  ["now", "Now"],
+  ["today", "Today"],
+  ["week", "This week"],
+  ["info", "Info"]
+];
+function localStamp(ms) {
+  const d = new Date(ms);
+  const two = (n2) => String(n2).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+function ageText(ms) {
+  return ms >= DAY_MS ? `${Math.floor(ms / DAY_MS)}d` : age(ms);
+}
+function oneLine(text) {
+  return text.replace(/[\s\u0000-\u001f\u007f]+/g, " ").trim();
+}
+function todoRow(t, now) {
+  const facts = [`${t.count} ${t.count === 1 ? "signal" : "signals"}`, ageText(now - t.created_at)];
+  if (t.status === "delegated" && t.delegate) facts.push(`to ${oneLine(t.delegate)}`);
+  if (t.status === "snoozed" && t.snooze_until !== null)
+    facts.push(`until ${localStamp(t.snooze_until)}`);
+  if (t.status === "done" && t.closed_by) facts.push(`closed by ${oneLine(t.closed_by)}`);
+  return `  T${t.id}  ${oneLine(t.title)}  (${facts.join(", ")})`;
+}
+function signalRow(s, now) {
+  const facts = [ageText(now - s.created_at)];
+  if (s.repeats > 1) facts.unshift(`${s.repeats} times`);
+  return `  S${s.id}  [${oneLine(s.source)}] ${oneLine(s.text)}  (${facts.join(", ")})`;
+}
+function formatTodos(list, untriaged, now) {
+  const groups = [
+    ...PRIORITY_GROUPS.map(([priority, name]) => [
+      name,
+      list.filter((t) => t.status === "open" && t.priority === priority).map((t) => todoRow(t, now))
+    ]),
+    ...[
+      ["delegated", "Delegated"],
+      ["snoozed", "Snoozed"],
+      ["done", "Done"]
+    ].map(([status, name]) => [
+      name,
+      list.filter((t) => t.status === status).map((t) => todoRow(t, now))
+    ]),
+    ["Waiting for triage", untriaged.map((s) => signalRow(s, now))]
+  ];
+  const shown2 = groups.filter(([, rows]) => rows.length);
+  if (!shown2.length) return "Inbox is empty.";
+  return shown2.map(([name, rows]) => [`${name} (${rows.length})`, ...rows].join("\n")).join("\n\n");
+}
+
+// apps/muster-plugin/src/ask-round.ts
+import { readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync4 } from "node:fs";
+import { join as join10 } from "node:path";
+
+// apps/muster-plugin/src/ask-files.ts
+import { randomBytes as randomBytes6 } from "node:crypto";
+import {
+  existsSync as existsSync5,
+  mkdirSync as mkdirSync5,
+  readdirSync,
+  readFileSync as readFileSync4,
+  renameSync as renameSync6,
+  statSync as statSync2,
+  writeFileSync as writeFileSync4
+} from "node:fs";
+import { dirname as dirname5, join as join7 } from "node:path";
+var INGEST_LOCK_STALE_MS = 2 * 6e4;
+function asksDir(home = musterHome()) {
+  return join7(home, "asks");
+}
+function writeAtomic(path, text) {
+  const temp = join7(dirname5(path), `.${randomBytes6(6).toString("hex")}.tmp`);
+  writeFileSync4(temp, text, { mode: 384 });
+  renameSync6(temp, path);
+}
+var markerPath = (home, sessionId) => join7(asksDir(home), `${sessionId}.live`);
+var markerAside = (home, sessionId) => `${markerPath(home, sessionId)}.rm`;
+var RECORD_FILE = /^\d{13}-\d+-[0-9a-f]+\.json$/;
+function spoolPending(home, sessionId) {
+  try {
+    return readdirSync(join7(asksDir(home), "spool", sessionId)).some((f) => RECORD_FILE.test(f));
+  } catch {
+    return false;
+  }
+}
+var HELD_WINDOW_MS = { before: 1e3, after: 15e3 };
+function stopHeld(home, sessionId, key, at) {
+  try {
+    const file = join7(home, "blocks", `${sessionId.replace(/[^\w.-]/g, "_")}.json`);
+    const block = JSON.parse(readFileSync4(file, "utf8"));
+    if (typeof block.stop === "string") return block.stop !== "" && block.stop === key;
+    const held = block.at;
+    return typeof held === "number" && held >= at - HELD_WINDOW_MS.before && held <= at + HELD_WINDOW_MS.after;
+  } catch {
+    return false;
+  }
+}
+
+// apps/muster-plugin/src/ask-ingest.ts
+import { randomBytes as randomBytes7 } from "node:crypto";
+import {
+  existsSync as existsSync7,
+  mkdirSync as mkdirSync7,
+  readdirSync as readdirSync3,
+  readFileSync as readFileSync6,
+  renameSync as renameSync8,
+  rmSync as rmSync3,
+  unlinkSync,
+  utimesSync
+} from "node:fs";
+import { join as join9 } from "node:path";
+
+// apps/muster-plugin/src/session.ts
+import {
+  closeSync as closeSync2,
+  existsSync as existsSync6,
+  openSync as openSync2,
+  readFileSync as readFileSync5,
+  readSync,
+  mkdirSync as mkdirSync6,
+  readdirSync as readdirSync2,
+  renameSync as renameSync7,
+  rmSync as rmSync2,
+  statSync as statSync3,
+  writeFileSync as writeFileSync5
+} from "node:fs";
+import { homedir as homedir4 } from "node:os";
+import { dirname as dirname6, join as join8 } from "node:path";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+var CACHE_PATH = join8(musterHome(), "stop-hook-cache.v1.json");
+function joinsInLine(line) {
+  if (!line.includes("join_room")) return [];
+  const entry = JSON.parse(line);
+  const found = [];
+  if (entry.type === "assistant" && Array.isArray(entry.message?.content)) {
+    for (const block of entry.message.content) {
+      if (block?.type === "tool_use" && /join_room$/.test(block.name ?? ""))
+        found.push(block.input);
+    }
+  }
+  const payload = entry.type === "response_item" ? entry.payload : void 0;
+  if (payload?.type === "function_call" && /join_room$/.test(payload.name ?? "")) {
+    found.push(JSON.parse(payload.arguments));
+  }
+  if (payload?.type === "custom_tool_call" && typeof payload.input === "string") {
+    for (const call of payload.input.matchAll(/join_room\(\s*\{([^}]*)\}/g)) {
+      found.push({ room_id: field(call[1], "room_id"), agent_id: field(call[1], "agent_id") });
+    }
+  }
+  if (entry.source === "MODEL" && Array.isArray(entry.tool_calls)) {
+    for (const call of entry.tool_calls) {
+      if (call?.name === "call_mcp_tool" && /^"?join_room"?$/.test(call.args?.ToolName ?? "")) {
+        const args = call.args.Arguments;
+        found.push(typeof args === "string" ? JSON.parse(args) : args);
+      }
+    }
+  }
+  const update = entry.method === "session/update" ? entry.params?.update : void 0;
+  if (update?.sessionUpdate === "tool_call" && update.rawInput) {
+    const input = update.rawInput;
+    if (/join_room$/.test(input.tool_name ?? "")) found.push(input.tool_input);
+    else if (/join_room$/.test(update._meta?.["x.ai/tool"]?.name ?? update.title ?? ""))
+      found.push(input);
+  }
+  return found.filter(
+    (m) => typeof m?.room_id === "string" && typeof m?.agent_id === "string"
+  );
+}
+function field(objectSource, name) {
+  return objectSource.match(new RegExp(`${name}\\s*:\\s*\\\\?["'\`]([^"'\`\\\\]+)`))?.[1];
+}
+function scanTranscript(path, cachePath = CACHE_PATH) {
+  let cache = {};
+  try {
+    cache = JSON.parse(readFileSync5(cachePath, "utf8"));
+  } catch {
+  }
+  const size = statSync3(path).size;
+  let { offset, joins } = cache[path] ?? { offset: 0, joins: [] };
+  if (offset > size) ({ offset, joins } = { offset: 0, joins: [] });
+  if (size > offset) {
+    const buf = Buffer.alloc(size - offset);
+    const fd = openSync2(path, "r");
+    try {
+      readSync(fd, buf, 0, buf.length, offset);
+    } finally {
+      closeSync2(fd);
+    }
+    const end = buf.lastIndexOf(10) + 1;
+    for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
+      try {
+        joins.push(...joinsInLine(line));
+      } catch {
+      }
+    }
+    offset += end;
+    cache[path] = { offset, joins };
+    const tmp = `${cachePath}.${process.pid}.tmp`;
+    writeFileSync5(tmp, JSON.stringify(cache), { mode: 384 });
+    renameSync7(tmp, cachePath);
+  }
+  return joins;
+}
+function openMemberships(joins, path = dbPath()) {
+  if (!joins.length || !existsSync6(path)) return [];
+  const db = new DatabaseSync3(path, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 2000;");
+    const active = db.prepare(
+      `SELECT r.mode, m.last_seen, m.last_poll_at FROM members m JOIN rooms r ON r.id = m.room_id
+        WHERE m.room_id = ? AND m.agent_id = ? AND m.active = 1 AND r.status = 'open'`
+    );
+    const unread = db.prepare(
+      // whole rows: a database the plugin has not migrated yet has no to_agent
+      `SELECT * FROM messages
+        WHERE room_id = ? AND sender != ? AND kind != 'system' AND id > ? ORDER BY id`
+    );
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const j of [...joins].reverse()) {
+      const key = `${j.room_id}/${j.agent_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = active.get(j.room_id, j.agent_id);
+      if (!row) continue;
+      const messages = unread.all(j.room_id, j.agent_id, row.last_seen);
+      const routing = { mode: row.mode };
+      const pending = messages.filter((m) => addressedTo(m, j.agent_id, routing)).map(({ id, sender, kind }) => ({ id, sender, kind }));
+      out.push({
+        room_id: j.room_id,
+        agent_id: j.agent_id,
+        mode: row.mode,
+        pending,
+        last_poll_at: row.last_poll_at
+      });
+    }
+    return out;
+  } finally {
+    db.close();
+  }
+}
+var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join8(homedir4(), ".claude");
+
+// apps/muster-plugin/src/ask-ingest.ts
+var SPOOL_MAX_PER_SESSION = 1e3;
+var RECORD_FILE2 = /^\d{13}-\d+-[0-9a-f]+\.json$/;
+var SESSION_DIR = /^[\w.-]{1,128}$/;
+function syncMarker(home, sessionId, readState, opts = {}) {
+  const path = markerPath(home, sessionId);
+  const aside = markerAside(home, sessionId);
+  const state = readState();
+  if (state.live) {
+    writeMarker(home, path, state.epoch);
+    rmSync3(aside, { force: true });
+    return;
+  }
+  if (spoolPending(home, sessionId)) return;
+  try {
+    renameSync8(path, aside);
+  } catch {
+  }
+  opts.aside?.();
+  const again = spoolPending(home, sessionId) ? null : readState();
+  if (again?.live) writeMarker(home, path, again.epoch);
+  else if (!again && !existsSync7(path)) {
+    try {
+      renameSync8(aside, path);
+    } catch {
+      if (!existsSync7(path)) writeMarker(home, path, state.epoch);
+    }
+  }
+  rmSync3(aside, { force: true });
+}
+function writeMarker(home, path, epoch) {
+  mkdirSync7(asksDir(home), { recursive: true, mode: 448 });
+  writeAtomic(path, String(epoch));
+}
+function healMarkers(home, store2) {
+  const written = [];
+  const removed = [];
+  const live = new Set(store2.askLiveSessions());
+  for (const sid of live) {
+    const path = markerPath(home, sid);
+    const want = String(store2.askMarkerState(sid).epoch);
+    let have;
+    try {
+      have = readFileSync6(path, "utf8").trim();
+    } catch {
+      have = void 0;
+    }
+    if (have !== want) {
+      syncMarker(home, sid, () => store2.askMarkerState(sid));
+      written.push(sid);
+    }
+  }
+  const others = /* @__PURE__ */ new Set();
+  for (const name of listDir(asksDir(home))) {
+    const sid = name.endsWith(".live") ? name.slice(0, -".live".length) : name.endsWith(".live.rm") ? name.slice(0, -".live.rm".length) : "";
+    if (sid && !live.has(sid) && SESSION_DIR.test(sid)) others.add(sid);
+  }
+  for (const sid of others) {
+    syncMarker(home, sid, () => store2.askMarkerState(sid));
+    if (!existsSync7(markerPath(home, sid))) removed.push(sid);
+  }
+  return { written, removed };
+}
+var hintPath = (home) => join9(asksDir(home), "ingest.lock");
+function hint(home) {
+  try {
+    mkdirSync7(hintPath(home), { mode: 448 });
+  } catch {
+  }
+  try {
+    const t = /* @__PURE__ */ new Date();
+    utimesSync(hintPath(home), t, t);
+  } catch {
+  }
+}
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+function withAsksLock(home, store2, fn, opts = {}) {
+  const owner = `${process.pid}-${randomBytes7(6).toString("hex")}`;
+  const deadline = Date.now() + (opts.waitMs ?? 0);
+  while (!store2.askLockTake(owner, process.pid, Date.now())) {
+    if (Date.now() >= deadline) return { busy: true };
+    sleepSync(50);
+  }
+  mkdirSync7(asksDir(home), { recursive: true, mode: 448 });
+  hint(home);
+  const lock = {
+    owner,
+    touch: () => {
+      hint(home);
+      return store2.askLockTouch(owner, Date.now());
+    }
+  };
+  try {
+    return { busy: false, value: fn(lock) };
+  } finally {
+    rmSync3(hintPath(home), { recursive: true, force: true });
+    try {
+      store2.askLockRelease(owner);
+    } catch (err) {
+      log({ event: "ask-ingest", release: kindOf(err) }, home);
+    }
+  }
+}
+var LockGone = class extends Error {
+};
+function defaultLookup(home, dbFile) {
+  const cache = /* @__PURE__ */ new Map();
+  return (record) => {
+    const hit = cache.get(record.session_id);
+    if (hit) return hit;
+    const path = record.transcript_path;
+    const transcript = Boolean(path) && existsSync7(path);
+    let member = null;
+    if (transcript) {
+      try {
+        const found2 = openMemberships(
+          scanTranscript(path, join9(home, "stop-hook-cache.v1.json")),
+          dbFile
+        )[0];
+        if (found2) member = { agent: found2.agent_id, room_id: found2.room_id };
+      } catch (err) {
+        log({ event: "ask-ingest", lookup: kindOf(err) }, home);
+      }
+    }
+    const found = { member, transcript };
+    cache.set(record.session_id, found);
+    return found;
+  };
+}
+function kindOf(err) {
+  const e = err;
+  return String(e?.code ?? e?.name ?? "Error");
+}
+function isRecord(value, sessionId) {
+  const r = value;
+  return !!r && typeof r === "object" && r.v === 1 && r.session_id === sessionId && typeof r.event === "string" && typeof r.capture_ms === "number" && typeof r.request_id === "string" && typeof r.generation === "string" && !!r.fields && typeof r.fields === "object";
+}
+function overflow(dir, files, max) {
+  if (files.length <= max) return { kept: files, dropped: 0 };
+  let excess = files.length - max;
+  const gone = /* @__PURE__ */ new Set();
+  for (const f of files) {
+    if (!excess) break;
+    try {
+      if (JSON.parse(readFileSync6(join9(dir, f), "utf8")).event !== "Stop")
+        continue;
+    } catch {
+      continue;
+    }
+    gone.add(f);
+    excess--;
+  }
+  for (const f of files) {
+    if (!excess) break;
+    if (gone.has(f)) continue;
+    gone.add(f);
+    excess--;
+  }
+  for (const f of gone) rmSync3(join9(dir, f), { force: true });
+  return { kept: files.filter((f) => !gone.has(f)), dropped: gone.size };
+}
+function listDir(dir) {
+  try {
+    return readdirSync3(dir);
+  } catch {
+    return [];
+  }
+}
+function drain(home, store2, lock, opts, result) {
+  const spool = join9(asksDir(home), "spool");
+  const lookup = opts.lookup ?? defaultLookup(home, join9(home, "rooms.db"));
+  const touched = /* @__PURE__ */ new Set();
+  for (const sid of listDir(spool).sort()) {
+    if (!SESSION_DIR.test(sid)) continue;
+    const dir = join9(spool, sid);
+    const all = listDir(dir).filter((f) => RECORD_FILE2.test(f)).sort();
+    const { kept, dropped } = overflow(dir, all, opts.maxPerSession ?? SPOOL_MAX_PER_SESSION);
+    if (dropped) {
+      result.overflow += dropped;
+      log({ event: "ask-ingest", session: sid.slice(0, 8), overflow: dropped }, home);
+    }
+    for (const file of kept) {
+      const path = join9(dir, file);
+      let record;
+      try {
+        record = JSON.parse(readFileSync6(path, "utf8"));
+      } catch (err) {
+        if (err.code === "ENOENT") continue;
+        record = void 0;
+      }
+      if (!isRecord(record, sid)) {
+        rmSync3(path, { force: true });
+        result.broken++;
+        log({ event: "ask-ingest", session: sid.slice(0, 8), broken: 1 }, home);
+        continue;
+      }
+      try {
+        const held = record.event === "Stop" && stopHeld(home, sid, record.fields.stop_key ?? "", record.capture_ms);
+        const outcome = store2.ingestAsk(record, lookup(record), {
+          owner: lock.owner,
+          ...held ? { held } : {}
+        });
+        result[outcome.status]++;
+        touched.add(sid);
+      } catch (err) {
+        if (err instanceof AskLockLost) throw new LockGone();
+        result.failed++;
+        log({ event: "ask-ingest", session: sid.slice(0, 8), error: kindOf(err) }, home);
+        break;
+      }
+      try {
+        unlinkSync(path);
+      } catch {
+      }
+      if (!lock.touch()) throw new LockGone();
+    }
+  }
+  for (const sid of touched) {
+    if (!lock.touch()) throw new LockGone();
+    try {
+      syncMarker(home, sid, () => store2.askMarkerState(sid));
+    } catch (err) {
+      log({ event: "ask-ingest", session: sid.slice(0, 8), marker: kindOf(err) }, home);
+    }
+  }
+}
+var spoolEmpty = (home) => {
+  const spool = join9(asksDir(home), "spool");
+  return listDir(spool).every((sid) => !listDir(join9(spool, sid)).some((f) => RECORD_FILE2.test(f)));
+};
+function pendingCount(home) {
+  const spool = join9(asksDir(home), "spool");
+  return listDir(spool).reduce(
+    (n2, sid) => n2 + listDir(join9(spool, sid)).filter((f) => RECORD_FILE2.test(f)).length,
+    0
+  );
+}
+function drainHeld(home, store2, lock, opts, result) {
+  for (let pass = 0; pass < 5; pass++) {
+    const failedBefore = result.failed;
+    try {
+      drain(home, store2, lock, opts, result);
+    } catch (err) {
+      if (!(err instanceof LockGone)) throw err;
+      result.busy = true;
+      log({ event: "ask-ingest", lock: "taken over" }, home);
+      return;
+    }
+    try {
+      store2.pruneAsks();
+    } catch (err) {
+      log({ event: "ask-ingest", prune: kindOf(err) }, home);
+    }
+    if (result.failed > failedBefore || spoolEmpty(home)) return;
+  }
+}
+function ingestSpool(opts = {}) {
+  const home = opts.home ?? musterHome();
+  const result = {
+    busy: false,
+    applied: 0,
+    duplicate: 0,
+    dropped: 0,
+    failed: 0,
+    broken: 0,
+    overflow: 0
+  };
+  mkdirSync7(asksDir(home), { recursive: true, mode: 448 });
+  const store2 = opts.store ?? new RoomStore(join9(home, "rooms.db"));
+  if (opts.lock) {
+    drainHeld(home, store2, opts.lock, opts, result);
+    return result;
+  }
+  for (let round = 0; round < 5; round++) {
+    let held;
+    const failedBefore = result.failed;
+    try {
+      held = withAsksLock(home, store2, (lock) => drainHeld(home, store2, lock, opts, result));
+    } catch (err) {
+      result.failed += pendingCount(home);
+      log({ event: "ask-ingest", error: kindOf(err) }, home);
+      break;
+    }
+    if (held.busy) {
+      if (round === 0) result.busy = true;
+      break;
+    }
+    if (result.busy || result.failed > failedBefore || spoolEmpty(home)) break;
+  }
+  return result;
+}
+function formatIngest(r) {
+  if (r.busy) return "another ingester is running";
+  const parts = [`${r.applied} applied`, `${r.duplicate} duplicate`, `${r.dropped} dropped`];
+  if (r.failed) parts.push(`${r.failed} left for later (database busy)`);
+  if (r.broken) parts.push(`${r.broken} broken`);
+  if (r.overflow) parts.push(`${r.overflow} over the spool cap`);
+  return parts.join(", ");
+}
+
+// apps/muster-plugin/src/ask-round.ts
+var STALE_MS = 24 * 36e5;
+function modState(home, sessionId) {
+  try {
+    const parsed = JSON.parse(
+      readFileSync7(join10(home, "mod", `${sessionId}.json`), "utf8")
+    );
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function modIdleSince(home, sessionId) {
+  const mod = modState(home, sessionId);
+  return mod?.turn === "idle" && typeof mod.lastTurnEndedAt === "number" ? mod.lastTurnEndedAt : null;
+}
+function cliAskStatus(home, extension = {}) {
+  return (ctx) => {
+    if (stopHeld(home, ctx.session_id, ctx.stop_key, ctx.candidate_at)) return false;
+    if (extension[ctx.session_id]?.waiting) return false;
+    if (ctx.client === "claude") {
+      if (ctx.idle_prompt) return true;
+      const since = modIdleSince(home, ctx.session_id);
+      return since !== null && since >= ctx.candidate_at;
+    }
+    return ctx.client === "codex";
+  };
+}
+function pidAlive2(pid) {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+function claudeSessionAlive(sessionId, dir = claudeDir()) {
+  let names;
+  try {
+    names = readdirSync4(join10(dir, "sessions")).filter((n2) => n2.endsWith(".json"));
+  } catch {
+    return false;
+  }
+  return names.some((name) => {
+    try {
+      const s = JSON.parse(readFileSync7(join10(dir, "sessions", name), "utf8"));
+      return s.sessionId === sessionId && pidAlive2(s.pid);
+    } catch {
+      return false;
+    }
+  });
+}
+var defaultAlive = (sessionId, client) => client === "claude" && claudeSessionAlive(sessionId);
+function asksRound(store2, opts = {}) {
+  const home = opts.home ?? store2.home;
+  const now = opts.now ?? Date.now();
+  const alive = opts.alive ?? defaultAlive;
+  const result = {
+    busy: false,
+    promoted: [],
+    superseded: [],
+    swept: [],
+    failed: []
+  };
+  const step = (name, fn) => {
+    try {
+      fn();
+    } catch (err) {
+      result.failed.push(name);
+      const e = err;
+      log({ event: "ask-round", step: name, error: String(e?.code ?? e?.name ?? "Error") }, home);
+    }
+  };
+  const steps = (lock) => {
+    step("ingest", () => {
+      ingestSpool({ home, store: store2, lock });
+    });
+    if (!opts.promoteOnly)
+      step("mod idle", () => {
+        for (const b of store2.askLiveBlocking()) {
+          if (b.client !== "claude") continue;
+          const since = modIdleSince(home, b.session_id);
+          if (since !== null && since >= b.since && store2.askEvent(b.session_id, "ModIdle", since) !== null)
+            result.superseded.push(b.session_id);
+        }
+      });
+    step("promote", () => {
+      result.promoted = store2.promoteAsks(cliAskStatus(home, opts.extension), now);
+    });
+    if (!opts.promoteOnly) {
+      step("sweep", () => {
+        for (const s of store2.askLiveSessionsSeen()) {
+          let last = s.last;
+          try {
+            last = Math.max(last, statSync4(join10(home, "state", s.session_id)).mtimeMs);
+          } catch {
+          }
+          if (now - last <= STALE_MS || alive(s.session_id, s.client)) continue;
+          if (store2.askEvent(s.session_id, "Sweep", now) !== null) result.swept.push(s.session_id);
+        }
+      });
+      step("mirror", () => {
+        store2.healSessionAsksMirror();
+      });
+    }
+    step("markers", () => {
+      healMarkers(home, store2);
+    });
+  };
+  step("lock", () => {
+    if (withAsksLock(home, store2, steps).busy) result.busy = true;
+  });
+  return result;
+}
+
+// apps/muster-plugin/src/inbox-tick.ts
+var TRIAGE_MIN_INTERVAL_MS = 9 * 6e4;
+var signals = (n2) => `${n2} new signal${n2 === 1 ? "" : "s"}`;
+function wakeText(agentId, count3) {
+  return `@${agentId} ${signals(count3)}. Call inbox_pending.`;
+}
+function tick(store2, opts = {}) {
+  const now = opts.now ?? Date.now();
+  try {
+    const { expired } = expireGrants(store2, now);
+    if (expired.length) log({ event: "inbox-tick", expired: expired.map((g) => g.id) });
+  } catch (err) {
+    log({ event: "inbox-tick", error: err.message });
+  }
+  try {
+    asksRound(store2, { ...opts.asks, now });
+  } catch (err) {
+    log({ event: "inbox-tick", step: "asks", error: err.name }, store2.home);
+  }
+  return store2.wakeTriage({
+    at: now,
+    minIntervalMs: opts.minIntervalMs ?? TRIAGE_MIN_INTERVAL_MS,
+    force: opts.force,
+    text: wakeText
+  });
+}
+function formatTick(res, now = Date.now()) {
+  if (res.woke) return `woke ${res.agent_id} in room ${res.room_id}: ${signals(res.count)}`;
+  switch (res.reason) {
+    case "no triage agent":
+      return "no triage agent; signals wait in the Inbox";
+    case "nothing new":
+      return "nothing new";
+    case "too soon":
+    case "not yet read": {
+      const min = Math.max(0, Math.floor((now - res.last_wake) / 6e4));
+      const wait = res.count === 1 ? "1 signal waits" : `${res.count} signals wait`;
+      return res.reason === "too soon" ? `too soon: triage was woken ${min} min ago; ${wait} (--force wakes it now)` : `triage has not read the last wake (${min} min ago); ${wait} (--force wakes it now; a rejoin also resets it)`;
+    }
+  }
+}
+
+// apps/muster-plugin/src/owner.ts
+var OWNER_VERBS = ["allow", "approve", "reject", "reply", "delegate"];
+var AGENT_ENV = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_SESSION_ID",
+  "MUSTER_AGENT",
+  "CODEX_THREAD_ID",
+  "CODEX_SANDBOX",
+  "ANTIGRAVITY_AGENT",
+  "GROK_SESSION_ID"
+];
+function ownerActionRefusal(verb, env, callSession) {
+  if (!OWNER_VERBS.includes(verb)) return void 0;
+  if (verb === "allow" && callSession && env.CLAUDE_CODE_SESSION_ID === callSession)
+    return "This session is the one whose call was blocked; a session never allows its own call.";
+  if (AGENT_ENV.some((name) => env[name]))
+    return `"muster inbox act ${verb}" is the owner's action; agents must not run it. HUMAN: use the VS Code Inbox or a terminal outside agent sessions.`;
+  return void 0;
+}
+function requireOwner(verb, env) {
+  if (AGENT_ENV.some((name) => env[name]))
+    throw new Error(
+      `"muster ${verb}" is the owner's action; agents must not run it. HUMAN: use the VS Code Inbox or a terminal outside agent sessions.`
+    );
+}
+function asksFinishedMessage(todoId2, ledgerIds) {
+  const asks = ledgerIds.map((id) => `L${id}`).join(", ");
+  return `T${todoId2}: ${asks} ${ledgerIds.length === 1 ? "was" : "were"} already finished, so T${todoId2} is closed.`;
+}
+
+// apps/muster-plugin/src/answer-delivery.ts
+import { dirname as dirname7 } from "node:path";
+
+// apps/muster-plugin/src/inbox.ts
+import { randomBytes as randomBytes8 } from "node:crypto";
+import {
+  existsSync as existsSync8,
+  mkdirSync as mkdirSync8,
+  readFileSync as readFileSync8,
+  readdirSync as readdirSync5,
+  renameSync as renameSync9,
+  rmSync as rmSync4,
+  statSync as statSync5,
+  writeFileSync as writeFileSync6
+} from "node:fs";
+import { join as join11 } from "node:path";
+var MOD_ALIVE_MS = 9e4;
+var SESSION_ID = /^[0-9a-f-]{36}$/i;
+function modAlive(home, session) {
+  if (!SESSION_ID.test(session)) return false;
+  try {
+    return Date.now() - statSync5(join11(home, "mod", `${session}.json`)).mtimeMs < MOD_ALIVE_MS;
+  } catch {
+    return false;
+  }
+}
+function queueInbox(home, session, text) {
+  if (!SESSION_ID.test(session)) throw new Error(`not a session id: ${session}`);
+  const dir = join11(home, "inbox", session);
+  mkdirSync8(dir, { recursive: true, mode: 448 });
+  const name = `${Date.now()}-${randomBytes8(3).toString("hex")}.txt`;
+  writeFileSync6(join11(dir, `.${name}.tmp`), text.trim(), { mode: 384 });
+  renameSync9(join11(dir, `.${name}.tmp`), join11(dir, name));
+}
+
+// apps/muster-plugin/src/answer-delivery.ts
+var SESSION_ID2 = /^[0-9a-f-]{36}$/i;
+function realDeps(home = dirname7(dbPath())) {
+  return {
+    modAlive: (sid) => modAlive(home, sid),
+    queue: (sid, text) => queueInbox(home, sid, text)
+  };
+}
+function answerText(id, text) {
+  return `Answer from HUMAN (Muster Inbox) [muster-answer ${id}]:
+
+${text}`;
+}
+function askerIn(store2, roomId2, agent, over = {}) {
+  const m = roomId2 && agent ? store2.members(roomId2).find((x) => x.agent_id === agent) : void 0;
+  return {
+    agent,
+    room_id: roomId2,
+    session_id: over.session_id || m?.session_id || "",
+    client: over.client || m?.client || ""
+  };
+}
+function channelFor(asker, ctx) {
+  const session = SESSION_ID2.test(asker.session_id);
+  if (session && asker.client === "claude" && ctx.modAlive) return "queue";
+  if (session && asker.client === "codex") return "app-server";
+  return ctx.inRoom ? "room" : "manual";
+}
+function inOpenRoom(store2, asker) {
+  if (!asker.room_id) return false;
+  try {
+    if (store2.getRoom(asker.room_id).status !== "open") return false;
+  } catch {
+    return false;
+  }
+  return !asker.agent || store2.members(asker.room_id).some((m) => m.agent_id === asker.agent);
+}
+var paste = (who2, session, text, id) => `No room to wake ${who2} in: tell session ${session || "(unknown)"} by hand. Paste this into it:
+  ${text}
+Then record it: muster answers delivery ${id} copied`;
+function deliverAnswers(store2, list, deps = realDeps()) {
+  const plans = list.map((input) => {
+    const { asker, text } = input;
+    const live = SESSION_ID2.test(asker.session_id) && deps.modAlive(asker.session_id);
+    const channel = channelFor(asker, { inRoom: inOpenRoom(store2, asker), modAlive: live });
+    const id = newAnswerId();
+    const stored = channel === "queue" || channel === "app-server" ? answerText(id, text) : text;
+    return { input, channel, id, stored };
+  });
+  const given = store2.answerGiveAll(
+    plans.map(({ input, channel, id, stored }) => ({
+      delivery_id: id,
+      todo_id: input.todo_id,
+      kind: input.kind,
+      agent: input.asker.agent,
+      room_id: input.asker.room_id,
+      session_id: input.asker.session_id,
+      client: input.asker.client,
+      channel,
+      text: stored,
+      closes: input.closes,
+      resolves: input.resolves
+    }))
+  );
+  return plans.map(({ input, channel, id }, i) => {
+    const { answer, message } = given[i];
+    const who2 = input.asker.agent || "the agent";
+    const sid = input.asker.session_id;
+    if (channel === "room")
+      return {
+        answer,
+        message,
+        line: `told ${who2} in room ${input.asker.room_id} (delivery ${id})`
+      };
+    if (channel === "manual") return { answer, message, line: paste(who2, sid, input.text, id) };
+    if (channel === "app-server")
+      return {
+        answer,
+        message,
+        line: `told ${who2}: VS Code starts a turn in Codex session ${sid} once it is idle (pending, delivery ${id})`
+      };
+    try {
+      deps.queue(sid, answer.text);
+    } catch (err) {
+      const failed = store2.answerReport(id, "failed", err.message);
+      return { answer: failed, message, line: paste(who2, sid, input.text, id) };
+    }
+    return {
+      answer: store2.answerReport(id, "queued"),
+      message,
+      line: `told ${who2} in its session ${sid} (queued, delivery ${id})`
+    };
+  });
+}
+function deliverAnswer(store2, input, deps = realDeps()) {
+  return deliverAnswers(store2, [input], deps)[0];
+}
+
+// apps/muster-plugin/src/launchd.ts
+import { spawnSync as spawnSync2 } from "node:child_process";
+import { existsSync as existsSync9, mkdirSync as mkdirSync9, readFileSync as readFileSync9, realpathSync as realpathSync4, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
+import { homedir as homedir5 } from "node:os";
+import { dirname as dirname8, join as join12 } from "node:path";
+var LABEL = "com.spheretech.muster.inbox";
+var DEFAULT_INTERVAL_SEC = 600;
+var TIMER_ACTIONS = ["install", "remove", "status"];
+var NODE_FLAGS = ["--disable-warning=ExperimentalWarning"];
+var BOOTOUT_POLLS = 10;
+var BOOTOUT_POLL_MS = 200;
+var xml = (text) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+var unxml = (text) => text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+var logPath = (home, musterHome2) => join12(musterHome2 ?? join12(home, ".muster"), "inbox-tick.log");
+var plistPath = (home) => join12(home, "Library", "LaunchAgents", `${LABEL}.plist`);
+function checkInterval(sec, raw = String(sec)) {
+  if (!Number.isInteger(sec) || sec < 60)
+    throw new Error(`The interval takes whole seconds, at least 60, not "${raw}".`);
+  return sec;
+}
+function plistFor(nodePath, cliPath, intervalSec, home = homedir5(), musterHome2) {
+  checkInterval(intervalSec);
+  const log2 = xml(logPath(home, musterHome2));
+  const args = [nodePath, ...NODE_FLAGS, cliPath, "inbox", "tick"].map((a) => `    <string>${xml(a)}</string>`).join("\n");
+  const env = musterHome2 ? `  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MUSTER_HOME</key>
+    <string>${xml(musterHome2)}</string>
+  </dict>
+` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+${args}
+  </array>
+${env}  <key>StartInterval</key>
+  <integer>${intervalSec}</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>${log2}</string>
+  <key>StandardErrorPath</key>
+  <string>${log2}</string>
+</dict>
+</plist>
+`;
+}
+function realSystem() {
+  return {
+    home: homedir5(),
+    uid: process.getuid?.() ?? 0,
+    platform: process.platform,
+    exists: existsSync9,
+    realpath: (p) => {
+      try {
+        return realpathSync4(p);
+      } catch {
+        return p;
+      }
+    },
+    read: (p) => readFileSync9(p, "utf8"),
+    write: (p, text) => writeFileSync7(p, text),
+    mkdir: (p) => mkdirSync9(p, { recursive: true }),
+    remove: (p) => rmSync5(p, { force: true }),
+    // the CLI command is synchronous; a short blocking wait is fine there
+    sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+    launchctl: (args) => {
+      const res = spawnSync2("launchctl", args, { encoding: "utf8" });
+      if (res.error) return { code: -1, output: res.error.message };
+      return { code: res.status ?? -1, output: `${res.stdout}${res.stderr}`.trim() };
+    }
+  };
+}
+var sh = (word) => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+function fleeting(cli, home) {
+  return cli.includes("/plugins/cache/") || cli.startsWith(join12(home, ".vscode", "extensions") + "/") || cli.includes("/.worktrees/");
+}
+function timer(action, opts, sys) {
+  if (sys.platform !== "darwin")
+    throw new Error(
+      'The Inbox timer uses launchd, which only macOS has; run "muster inbox tick" from your own scheduler.'
+    );
+  const plist = plistPath(sys.home);
+  const log2 = logPath(sys.home, opts.musterHome);
+  const domain = `gui/${sys.uid}`;
+  const target = `${domain}/${LABEL}`;
+  const bootstrap = ["bootstrap", domain, plist];
+  const bootout = ["bootout", target];
+  const command2 = (args) => ["launchctl", ...args].map(sh).join(" ");
+  const loaded = () => sys.launchctl(["print", target]).code === 0;
+  const run2 = (args) => {
+    const res = sys.launchctl(args);
+    if (res.code !== 0)
+      throw new Error(`${command2(args)} failed (${res.code}): ${res.output || "no output"}`);
+    return `Ran ${command2(args)}`;
+  };
+  switch (action) {
+    case "install": {
+      const text = plistFor(
+        opts.nodePath,
+        opts.cliPath,
+        opts.intervalSec,
+        sys.home,
+        opts.musterHome
+      );
+      const real = sys.realpath(opts.cliPath);
+      const where = fleeting(opts.cliPath, sys.home) ? `${opts.cliPath} is` : real !== opts.cliPath && fleeting(real, sys.home) ? `${opts.cliPath} links to ${real}, which is` : null;
+      const warning = where ? [
+        `Warning: ${where} in a plugin cache, a VS Code extension or a worktree, which an update or a cleanup removes; pass --cli with a lasting path, such as ~/.local/bin/muster.`
+      ] : [];
+      if (!opts.yes)
+        return [
+          `Would write ${plist}:`,
+          "",
+          text.trimEnd(),
+          "",
+          "Then run:",
+          `  ${command2(bootout)}   (only when the job is already loaded)`,
+          `  ${command2(bootstrap)}`,
+          "",
+          ...warning,
+          "Nothing was changed; run it again with --yes to install."
+        ];
+      if (!sys.exists(opts.nodePath))
+        throw new Error(`The node ${opts.nodePath} does not exist; pass --node <path>.`);
+      if (!sys.exists(opts.cliPath))
+        throw new Error(`The CLI ${opts.cliPath} does not exist; pass --cli <path>.`);
+      const out = [...warning];
+      sys.mkdir(dirname8(plist));
+      sys.mkdir(dirname8(log2));
+      if (loaded()) {
+        out.push(run2(bootout));
+        let gone = false;
+        for (let i = 0; i < BOOTOUT_POLLS && !gone; i++) {
+          gone = !loaded();
+          if (!gone) sys.sleep(BOOTOUT_POLL_MS);
+        }
+        if (!gone)
+          throw new Error(
+            `${target} is still loaded ${BOOTOUT_POLLS * BOOTOUT_POLL_MS / 1e3} s after ${command2(bootout)}; try again in a moment.`
+          );
+      }
+      sys.write(plist, text);
+      out.push(`Wrote ${plist}`, run2(bootstrap));
+      out.push(`The Inbox tick runs every ${opts.intervalSec} s; it logs to ${log2}.`);
+      return out;
+    }
+    case "remove": {
+      if (!opts.yes)
+        return [
+          "Would run:",
+          `  ${command2(bootout)}   (only when the job is loaded)`,
+          `  ${["rm", plist].map(sh).join(" ")}`,
+          "",
+          "Nothing was changed; run it again with --yes to remove."
+        ];
+      const out = [];
+      if (loaded()) out.push(run2(bootout));
+      if (sys.exists(plist)) {
+        sys.remove(plist);
+        out.push(`Removed ${plist}`);
+      }
+      return out.length ? out : ["The Inbox timer is not installed."];
+    }
+    case "status": {
+      const present = sys.exists(plist);
+      const out = [
+        `plist: ${present ? plist : "none"}`,
+        `job: ${loaded() ? `loaded (${target})` : "not loaded"}`
+      ];
+      if (!present) return out;
+      const text = sys.read(plist);
+      const args = [
+        ...(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1] ?? "").matchAll(/<string>([^<]*)<\/string>/g)
+      ].map(([, a = ""]) => unxml(a));
+      const interval = /<key>StartInterval<\/key>\s*<integer>(\d+)<\/integer>/.exec(text)?.[1];
+      const shown2 = args.filter((a) => !NODE_FLAGS.includes(a));
+      out.push(`runs: ${shown2.join(" ")}${interval ? `, every ${interval} s` : ""}`);
+      const node = args[0];
+      const cli = args.at(-3);
+      if (node && !sys.exists(node))
+        out.push(`The node ${node} is gone; install the timer again (--node <path>).`);
+      if (cli && !sys.exists(cli))
+        out.push(
+          `The CLI ${cli} is gone (a plugin update?); install the timer again (--cli <path>).`
+        );
+      return out;
+    }
+  }
+}
 
 // apps/muster-plugin/src/cli.ts
 var USAGE = `muster: rooms where AI agents collaborate
@@ -999,14 +6903,79 @@ var USAGE = `muster: rooms where AI agents collaborate
   show  [room]              brief, members and whose turn it is
   watch [room] [--last N | --all] [--pretty]   the last 20 messages (or N, or all), then follow live
   log   [room] [--last N] [--pretty | --json [--after ID]]   the conversation
-  ledger [room] [--all] [--json]   the steward's ledger: open work and what finished in the last 7 days
-  ledger <room> done|drop L<n>     close or drop an item as HUMAN, telling the agent that asked
+  ledger [room] [--all] [--json]   the room's ledger: open work and what finished in the last 7 days
+  ledger <room> done|drop L<n> [<note>]   close or drop an item as HUMAN, telling the agent that asked (and the
+                            note, on its own line)
   ledger <room> reply L<n> <text>  answer an item as HUMAN; the answer goes to the agent and closes the item
+  search <query> [--room <room>] [--last N] [--json]   messages and ledger items that match every word, the best
+                            first (20, or N); case and Turkish accents do not matter
+  usage [room] [--days N] [--json]   what Muster handed each agent in the last 7 days (or N): calls, characters
+                            and ~tokens (characters / 4, an estimate) per day and tool; left out, every room
   say   <room> <message>    post as HUMAN (out of turn; agents see it next poll)
   remove <room> <agent>     take an agent out of the room
   close <room>
-  state --json [--watch]    open rooms and members as JSON, again on every change with --watch
+  signal [--source S] [--key K] [--priority now|today|week|info] [--room <room>] [--resolves] [--payload JSON]
+         -- <text>          add a signal to the Inbox; it prints S<n>, or S<n> \u2192 T<m> when it joined a todo at once
+                            (the same key). --source defaults to agent:$MUSTER_AGENT, or human; --resolves says the
+                            key's cause is over and closes its todo
+  inbox [--all] [--json]    the Inbox: todos by group (Now, Today, This week, Info, Delegated, Snoozed) and the
+                            signals waiting for triage; --all adds the todos done in the last 7 days
+  inbox act T<n> <action> [--to <agent>|T<m>] [--until <time>] [-- <text>]   flags go before --; after it, text
+                            close, snooze --until <ISO time | YYYY-MM-DD (09:00) | epoch ms>, merge --to T<m>,
+                            reopen (a done todo, not a merged one; these four take no text), note -- <text> (adds
+                            to the findings),
+                            approve or reject [-- <note>] (every unfinished ledger ask of the todo, as ledger done
+                            or drop; the note goes under each verdict), reply -- <text> (to the agent that asked),
+                            delegate --to <member> [-- <text>] (posts the todo to that member of its room),
+                            allow [--always] [--signal S<n>] (a blocked call, shown in full: its session may
+                            make that exact call once more, within 30 minutes, and no file is written; --always
+                            instead merges the call's exact rule into the project's .claude/settings.local.json
+                            and keeps it; a wider rule you write yourself with /permissions; --signal picks one
+                            of several calls; the
+                            agent is told in its room to retry, or the text to paste is printed). allow, approve,
+                            reject, reply and delegate are the owner's: refused inside agent sessions
+  inbox show T<n> [--json]  each blocked call of the todo in full: its signal, session, tool and input; --json
+                            adds the exact rule --always would write and which signals are one call (choice)
+  inbox grants [--json]     what the Inbox allowed that still holds: unused one-shot calls and --always rules
+  inbox grants remove G<n>  take a grant back; an --always rule leaves the file unless it was there before
+  inbox config session-asks [members|all|off]   whose session asks the Inbox captures: room members (the
+                            default), every session, or none; prints it, or sets it (the owner's: refused inside
+                            agent sessions)
+  inbox config codex-permission-owner [notify|blocked]   whether a Codex permission dialog stays in its terminal
+                            (notify, the default) or the Inbox holds it (blocked); prints or sets it, as above
+  inbox tick [--force]      one Inbox round: when signals wait for triage, wake the triage agent (at most every
+                            9 minutes, and not while it has not read the last wake; --force wakes it now)
+  inbox timer install|remove|status [--yes] [--interval SEC] [--cli PATH] [--node PATH]   the launchd job (macOS)
+                            that runs inbox tick every 600 s (or SEC) with this node and CLI (or PATH); without
+                            --yes, install and remove only print the plist and the commands
+  answers [--json]          the owner's answers from the Inbox, how each was delivered (7 days)
+  answers pending --json    the Codex answers waiting for VS Code to send them
+  answers claim|release <id>   a VS Code window takes a pending answer to send, or gives it back (the owner's)
+  answers delivery <id> queued|accepted|failed|unknown|copied [--why <text>]   how its send went (the owner's)
+  asks ingest               move the captured session asks (asks/spool) into the database, as the capture hook's
+                            ingester does; allowed inside agent sessions
+  asks promote [--status-json FILE]   ingest, then file the text candidates of idle sessions as session asks;
+                            FILE is the extension's {"<session>": {"waiting": true}} for Codex threads that wait
+  asks resolve <session> --generation ID   the owner answered what that turn asked (and older ones): closes them
+  asks reply <session> --epoch N [--request ID] [--channel queue|app-server|copy] < reply.txt   store your
+                            reply (read from stdin, never the arguments) to the session's text ask, checked first
+                            against the session (the epoch you saw, the ask still live, no question or dialog
+                            waiting, no other reply unfinished); prints its delivery id (the owner's)
+  asks delivery <id> queued|accepted|failed|unknown|copied   how the reply's send went (the owner's); ingest
+                            confirms it when the session's prompt carries [muster-reply <id>]
+  asks show <session> [--json]   the session's live asks
+  state --json [--watch] [--locks] [--inbox [--all]]   open rooms and members as JSON, again on every change with
+                            --watch; with --locks or --inbox an object: {"rooms": [...], "locks": [...],
+                            "inbox": {"todos": [...], "untriaged": [newest 200], "untriaged_total": N,
+                            "asks": [...], "answers": [...]}}, without payloads (muster inbox --json has them); asks is the private
+                            session-ask projection; answers the owner's answers (muster answers --json); --all adds the todos done in the last 7 days
   listen <room> <agent>     a line each time messages for the agent arrive (what a Grok agent's monitor runs)
+  lock <name> [--who <agent>] [--why <text>] -- <command> [args...]
+                            wait for the named lock (first come, first served), run the command holding it, give it
+                            up when the command exits and exit with its code; --who defaults to $MUSTER_AGENT
+  lock --list [--json]      each lock: its holder, why, since when, and its waiters in order
+  lock <name> --break       drop a hung holder by hand (its process keeps running); the next waiter goes
+  serve [--host ADDR] [--port N] [--new-token]   the rooms for your phone over Tailscale (port 7733)
   --version, -v             print the version
 
 For show, watch, log and ledger, [room] is an id, a unique id prefix or the room's name; left out, the only open room.
@@ -1014,9 +6983,24 @@ On a terminal (or with --pretty) messages are wrapped and coloured; NO_COLOR tur
 on. Into a pipe they print one per line.
 
 Data: $MUSTER_HOME or ~/.muster`;
-var { positionals, values } = parseArgs({
+var ALWAYS_TAKES_NO_RULE = "--always takes no rule now: it writes the exact rule for this call. Write a wider rule yourself with /permissions in that session.";
+{
+  const args = process.argv.slice(2);
+  const end = args.indexOf("--");
+  if ((end < 0 ? args : args.slice(0, end)).some((a) => a.startsWith("--always="))) {
+    console.error(ALWAYS_TAKES_NO_RULE);
+    process.exit(1);
+  }
+}
+var { positionals, values, tokens } = parseArgs({
   allowPositionals: true,
+  tokens: true,
   options: {
+    who: { type: "string" },
+    why: { type: "string" },
+    list: { type: "boolean" },
+    break: { type: "boolean" },
+    locks: { type: "boolean" },
     description: { type: "string", short: "d" },
     goals: { type: "string", short: "g" },
     "min-agents": { type: "string" },
@@ -1028,6 +7012,31 @@ var { positionals, values } = parseArgs({
     last: { type: "string" },
     all: { type: "boolean" },
     pretty: { type: "boolean" },
+    host: { type: "string" },
+    port: { type: "string" },
+    "new-token": { type: "boolean" },
+    room: { type: "string" },
+    days: { type: "string" },
+    source: { type: "string" },
+    key: { type: "string" },
+    priority: { type: "string" },
+    resolves: { type: "boolean" },
+    payload: { type: "string" },
+    to: { type: "string" },
+    until: { type: "string" },
+    inbox: { type: "boolean" },
+    force: { type: "boolean" },
+    yes: { type: "boolean" },
+    interval: { type: "string" },
+    cli: { type: "string" },
+    node: { type: "string" },
+    always: { type: "boolean" },
+    signal: { type: "string" },
+    generation: { type: "string" },
+    epoch: { type: "string" },
+    request: { type: "string" },
+    channel: { type: "string" },
+    "status-json": { type: "string" },
     help: { type: "boolean", short: "h" },
     version: { type: "boolean", short: "v" }
   }
@@ -1081,12 +7090,12 @@ function findRoom(arg) {
     hits.length ? `"${arg}" matches several rooms: ${hits.map((r) => r.id).join(", ")}` : `Unknown room: ${arg}`
   );
 }
-function count(value, what) {
+function count2(value, what) {
   if (value === void 0) return void 0;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 0)
+  const n2 = Number(value);
+  if (!Number.isInteger(n2) || n2 < 0)
     throw new Error(`${what} takes a whole number, not "${value}".`);
-  return n;
+  return n2;
 }
 function need(value, what) {
   if (!value) {
@@ -1096,6 +7105,459 @@ ${USAGE}`);
     process.exit(1);
   }
   return value;
+}
+var INBOX_ACTIONS = [
+  "close",
+  "snooze",
+  "delegate",
+  "merge",
+  "approve",
+  "reject",
+  "reply",
+  "note",
+  "allow",
+  "reopen"
+];
+function todoId(ref, what) {
+  const id = Number(/^T?(\d+)$/i.exec(ref ?? "")?.[1]);
+  if (!id) throw new Error(`Give ${what} as T<n>, not "${ref ?? ""}".`);
+  return id;
+}
+function when(value) {
+  if (!value) throw new Error("Snoozing needs --until <ISO time, date or epoch ms>.");
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  const ms = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3]), 9, 0).getTime() : /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+  if (!Number.isFinite(ms) || /^\d+$/.test(value) && ms < 1e11)
+    throw new Error(`--until takes milliseconds or a date, not "${value}".`);
+  if (ms <= Date.now()) throw new Error(`--until is in the past: ${value}.`);
+  return ms;
+}
+function answerAsker(todo, action, note) {
+  const to = todo.reply_to;
+  if (!to) throw new Error(`T${todo.id} has no ledger ask to ${action}.`);
+  const given = store.answerUndelivered(todo.id).find((a) => a.kind === "approve" || a.kind === "reject");
+  if (given)
+    throw new Error(
+      `T${todo.id} was already answered (${given.kind}: ${given.state}, delivery ${given.delivery_id}); it waits to be delivered (muster answers).`
+    );
+  const ask = todo.title.replace(/^@\S+:\s*/, "");
+  const said = `${action === "approve" ? "Approved" : "Not approved"}: ${ask}${note ? `
+${note}` : ""}`;
+  const out = deliverAnswer(store, {
+    todo_id: todo.id,
+    kind: action,
+    asker: askerIn(store, to.room_id, to.agent_id),
+    text: said,
+    closes: true
+  });
+  closeUnlessAsking(todo.id, "human");
+  const first = `T${todo.id} ${action === "approve" ? "approved" : "rejected"}: ${to.agent_id}`;
+  return out.answer.channel === "room" ? first : `${first}
+${out.line}`;
+}
+function closeUnlessAsking(id, by) {
+  if (store.todo(id).status !== "done" && !store.askTodoLive(id) && !store.answerUndelivered(id).length)
+    store.todoClose(id, by);
+}
+function closeByOwner(id) {
+  if (!store.askTodoLive(id)) {
+    store.todoClose(id, "human");
+    return;
+  }
+  requireOwner(`inbox act T${id} close`, process.env);
+  const home = dirname9(dbPath());
+  const done = withAsksLock(
+    home,
+    store,
+    () => {
+      store.todoOwnerClose(id);
+      healMarkers(home, store);
+    },
+    { waitMs: 2e3 }
+  );
+  if (done.busy) store.todoOwnerClose(id);
+}
+function reopenByOwner(id) {
+  if (!store.askTodoDropped(id)) {
+    store.todoReopen(id);
+    return;
+  }
+  requireOwner(`inbox act T${id} reopen`, process.env);
+  const home = dirname9(dbPath());
+  const done = withAsksLock(
+    home,
+    store,
+    () => {
+      store.todoOwnerReopen(id);
+      healMarkers(home, store);
+    },
+    { waitMs: 2e3 }
+  );
+  if (done.busy) store.todoOwnerReopen(id);
+}
+function inboxAct(ref, action, text) {
+  const id = todoId(ref, "the todo");
+  if (!INBOX_ACTIONS.includes(action))
+    throw new Error(`Unknown inbox action "${action ?? ""}": use ${INBOX_ACTIONS.join(", ")}.`);
+  if ((values.always || values.signal !== void 0) && action !== "allow")
+    throw new Error("--always and --signal go only with allow.");
+  if (values.always && text) throw new Error(ALWAYS_TAKES_NO_RULE);
+  const refusal = action === "allow" ? void 0 : ownerActionRefusal(action, process.env);
+  if (refusal) throw new Error(refusal);
+  const todo = store.todo(id);
+  if (todo.status === "done" && action !== "reopen") throw new Error(`T${id} is already done.`);
+  if (text && (action === "close" || action === "snooze" || action === "merge" || action === "allow" || action === "reopen"))
+    throw new Error(
+      `${action} takes no text after --; give the flags before -- and use note for a note.`
+    );
+  switch (action) {
+    case "close":
+      closeByOwner(id);
+      return `T${id} closed`;
+    case "reopen":
+      reopenByOwner(id);
+      return `T${id} reopened`;
+    case "snooze": {
+      const until = when(values.until);
+      store.todoSnooze(id, until);
+      return `T${id} snoozed until ${localStamp(until)}`;
+    }
+    case "merge": {
+      const into = todoId(values.to, "the todo to merge into (--to)");
+      store.todoMerge(id, into);
+      return `T${id} merged into T${into}`;
+    }
+    case "note":
+      store.todoNote(id, text);
+      return `T${id}: note added`;
+    case "approve":
+    case "reject": {
+      const asks = store.todoLedgerAsks(id);
+      if (!asks.length) return answerAsker(todo, action, text);
+      const open = asks.filter((a) => a.status !== "done" && a.status !== "dropped");
+      if (!open.length) {
+        closeUnlessAsking(id, "source");
+        return asksFinishedMessage(
+          id,
+          asks.map((a) => a.ledger_id)
+        );
+      }
+      const act = action;
+      const verdict = act === "approve" ? "done" : "drop";
+      let outcomes;
+      try {
+        outcomes = deliverAnswers(
+          store,
+          open.map((a) => {
+            const { to, said } = store.ledgerVerdict(a.room_id, a.ledger_id, verdict, text);
+            return {
+              todo_id: id,
+              kind: act,
+              asker: askerIn(store, a.room_id, to),
+              text: said,
+              closes: true,
+              resolves: [
+                { room_id: a.room_id, ledger_id: a.ledger_id, action: verdict, note: text }
+              ]
+            };
+          })
+        );
+      } catch (err) {
+        if (!(err instanceof ClosedRoomError)) throw err;
+        throw new Error(
+          `T${id} has an ask in room "${err.roomId}", which is ${err.status}, so nothing was ${action === "approve" ? "approved" : "rejected"}; close the todo with \`muster inbox act T${id} close\`.`,
+          { cause: err }
+        );
+      }
+      closeUnlessAsking(id, "human");
+      return [
+        `T${id} ${action === "approve" ? "approved" : "rejected"}: ${open.map((a) => `L${a.ledger_id}`).join(", ")}`,
+        // the room answers read as before; only an answer that went another way gets a line
+        ...outcomes.filter((o) => o.answer.channel !== "room").map((o) => o.line)
+      ].join("\n");
+    }
+    case "reply": {
+      const to = todo.reply_to;
+      if (!to && todo.session_ask)
+        throw new Error(
+          `T${id} is a session ask: reply in the session (the Inbox's Reply in session), not in a room.`
+        );
+      if (!todo.room_id && !to) throw new Error(`T${id} has no room to reply in.`);
+      if (!to) throw new Error(`T${id} has no agent to reply to.`);
+      if (!text) throw new Error("A reply needs the text after --.");
+      const out = deliverAnswer(store, {
+        todo_id: id,
+        kind: "reply",
+        asker: askerIn(store, to.room_id, to.agent_id),
+        text
+      });
+      const first = `T${id}: replied to ${to.agent_id}`;
+      return out.answer.channel === "room" ? first : `${first}
+${out.line}`;
+    }
+    case "delegate": {
+      if (todo.session_ask)
+        throw new Error(
+          `T${id} is a session ask: it is answered in its session, so it cannot be delegated.`
+        );
+      const agent = values.to?.trim();
+      if (!agent) throw new Error("Delegating needs --to <agent>.");
+      if (!todo.room_id) throw new Error(`T${id} has no room to delegate in.`);
+      const members = store.members(todo.room_id).map((m) => m.agent_id);
+      if (!members.includes(agent))
+        throw new Error(
+          `${agent} is not a member of room ${todo.room_id}; its members: ${members.join(", ") || "none"}.`
+        );
+      const out = deliverAnswer(store, {
+        todo_id: id,
+        kind: "delegate",
+        asker: askerIn(store, todo.room_id, agent),
+        text: `[T${id}] ${todo.title}${text ? `
+${text}` : ""}`
+      });
+      store.todoDelegate(id, agent);
+      const first = `T${id} delegated to ${agent}`;
+      return out.answer.channel === "room" ? first : `${first}
+${out.line}`;
+    }
+    case "allow":
+      return allowBlocked(todo, Boolean(values.always));
+  }
+}
+function blockedCall(signal) {
+  let payload;
+  try {
+    payload = JSON.parse(signal.payload);
+  } catch {
+    return void 0;
+  }
+  if (typeof payload.tool_name !== "string" || !payload.tool_name) return void 0;
+  const toolName = payload.tool_name;
+  const toolInput = payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {};
+  const call = {
+    signal,
+    payload,
+    toolName,
+    toolInput,
+    sessionId: payload.session_id ?? "",
+    hash: void 0,
+    cut: 0
+  };
+  if (toolName === "Bash") {
+    if (typeof toolInput.command === "string") call.hash = inputHash(toolName, toolInput);
+    else call.problem = "the blocked Bash call has no command";
+    return call;
+  }
+  call.cut = cutLength(toolInput);
+  if (call.cut) return call;
+  const hash = inputHash(toolName, toolInput);
+  if (payload.input_hash !== void 0 && payload.input_hash !== hash)
+    call.problem = "its stored input_hash does not match its stored input";
+  else call.hash = hash;
+  return call;
+}
+var shown = (call) => fullCall(call.toolName, call.toolInput).split("\n").map((l) => `  ${l}`).join("\n");
+var callKey = (c) => `${c.sessionId}\0${c.toolName}\0${c.hash ?? c.signal.key}`;
+var choices = (calls) => calls.map(
+  (c) => `  S${c.signal.id}  session ${c.sessionId.slice(0, 8) || "?"}  ${c.toolName}  ${summarize(c.toolName, c.toolInput)}`
+).join("\n");
+function chooseBlocked(id, signalRef) {
+  const calls = store.todoBlockedSignals(id).map(blockedCall).filter((c) => c !== void 0);
+  if (!calls.length) throw new Error(`T${id} has no blocked call to allow.`);
+  if (signalRef !== void 0) {
+    const sid = Number(/^S?(\d+)$/i.exec(signalRef.trim())?.[1]);
+    const chosen = calls.find((c) => c.signal.id === sid);
+    if (!chosen)
+      throw new Error(
+        `${signalRef} is not a blocked call of T${id}; its blocked calls:
+${choices(calls)}`
+      );
+    return chosen;
+  }
+  const distinct = /* @__PURE__ */ new Map();
+  for (const c of calls) distinct.set(callKey(c), c);
+  if (distinct.size > 1)
+    throw new Error(
+      `T${id} holds ${distinct.size} different blocked calls; choose one with --signal S<n>:
+` + choices([...distinct.values()])
+    );
+  return calls.at(-1);
+}
+function retryRefusal(id, call) {
+  return call.payload.retryable === false ? `T${id}: this denial can't be retried: the classifier gave no verdict. Ask the agent to try again later.` : void 0;
+}
+function onceRefusal(id, call) {
+  const { toolName, toolInput } = call;
+  if (call.cut)
+    return `T${id}'s call is too large to show in full (${toolName}, ${call.cut} chars); allow it in that session's terminal.`;
+  const hidden = hiddenCount(hashedInput(toolName, toolInput));
+  if (hidden)
+    return `T${id}'s call holds ${hidden} hidden character${hidden === 1 ? "" : "s"} (shown as \\u{\u2026}); allow it in that session's terminal if it is really meant.`;
+  if (!call.hash) return `T${id}'s blocked call cannot be allowed once: ${call.problem}.`;
+  if (!call.sessionId) return `T${id}'s blocked call has no session.`;
+  return void 0;
+}
+function allowBlocked(todo, always) {
+  const id = todo.id;
+  const call = chooseBlocked(id, values.signal);
+  const { signal, payload, toolName, toolInput, sessionId } = call;
+  const refusal = ownerActionRefusal("allow", process.env, sessionId);
+  if (refusal) throw new Error(refusal);
+  const noRetry = retryRefusal(id, call);
+  if (noRetry) throw new Error(noRetry);
+  const once = () => {
+    const refused = onceRefusal(id, call);
+    if (refused) return refused;
+    addOneShot(store, {
+      sessionId,
+      toolName,
+      inputHash: call.hash,
+      call: summarize(toolName, toolInput),
+      todoId: id
+    });
+    return void 0;
+  };
+  const lines = [];
+  let note;
+  let alwaysRule;
+  if (!always) {
+    const refused = once();
+    if (refused) throw new Error(refused);
+    lines.push(
+      `T${id} allowed once (${toolName}), in session ${sessionId}:`,
+      shown(call),
+      `That session may make this exact call once in the next ${ONE_SHOT_MAX_AGE_MS / 6e4} minutes; no file was written.`
+    );
+    let rule;
+    try {
+      rule = ruleFor(toolName, toolInput);
+    } catch (err) {
+      lines.push(
+        `No exact rule could keep allowing it (${err.message}): it can only be allowed once, or write a wider rule yourself with /permissions in that session.`
+      );
+    }
+    if (rule)
+      lines.push(
+        `To keep allowing it in the project, next time: allow --always, which writes ${escapeHidden(rule)}`
+      );
+    note = `allowed once (${toolName}):
+${fullCall(toolName, toolInput)}`;
+  } else {
+    let rule;
+    try {
+      rule = ruleFor(toolName, toolInput);
+    } catch (err) {
+      throw new Error(
+        `No exact rule can keep allowing this call (${escapeHidden(err.message)}); allow it once, or write a wider rule yourself with /permissions in that session.`,
+        { cause: err }
+      );
+    }
+    const projectDir = payload.project_dir || payload.cwd;
+    if (!projectDir) throw new Error(`T${id}'s blocked call has no project folder.`);
+    const { path, added, ignored } = addRule(store, { projectDir, rule, todoId: id, sessionId });
+    lines.push(
+      `T${id} allowed (always): ${escapeHidden(rule)}`,
+      added ? `wrote ${path}` : `already in ${path}`,
+      `The rule covers every agent session in ${dirname9(dirname9(path))}, its git worktrees included.`
+    );
+    if (!ignored)
+      lines.push(
+        `Warning: git does not ignore ${path}, so it could be committed; add .claude/settings.local.json to .gitignore.`
+      );
+    const refused = once();
+    if (refused)
+      lines.push(`It was not allowed once as well, so its retry may be blocked again: ${refused}`);
+    else
+      lines.push(
+        `${escapeHidden(rule)} names the blocked call exactly; it is also allowed once in session ${sessionId}.`
+      );
+    note = `allowed: ${rule} (always)`;
+    alwaysRule = rule;
+  }
+  const wake = `HUMAN allowed \`${summarize(toolName, toolInput)}\`. Retry that exact call now, unchanged.` + (alwaysRule === void 0 ? "" : ` The rule \`${escapeHidden(alwaysRule)}\` stays.`);
+  const agent = payload.agent ?? "";
+  const roomId2 = signal.room_id || todo.room_id;
+  store.todoNote(id, note);
+  const member = agent.startsWith("session:") ? "" : agent;
+  const asker = askerIn(store, member ? roomId2 : "", member, {
+    session_id: sessionId,
+    client: "claude"
+  });
+  lines.push(
+    deliverAnswer(store, { todo_id: id, kind: "allow", asker, text: wake, closes: true }).line
+  );
+  return lines.join("\n");
+}
+function showBlocked(ref) {
+  const id = todoId(ref, "the todo");
+  const todo = store.todo(id);
+  const calls = store.todoBlockedSignals(id).map(blockedCall).filter((c) => c !== void 0);
+  const head = `T${id}  ${escapeHidden(todo.title)}  (${todo.status})`;
+  if (!calls.length) return `${head}
+No blocked calls.`;
+  return [
+    head,
+    ...calls.map(
+      (c) => `S${c.signal.id}  session ${c.sessionId || "?"}  ${c.toolName}  ${localStamp(c.signal.created_at)}` + (c.cut ? `  (cut: ${c.cut} chars in full)` : "") + `
+${shown(c)}`
+    )
+  ].join("\n");
+}
+function showBlockedJson(ref) {
+  const id = todoId(ref, "the todo");
+  const todo = store.todo(id);
+  const calls = store.todoBlockedSignals(id).map(blockedCall).filter((c) => c !== void 0);
+  const keys = [...new Set(calls.map(callKey))];
+  const roots = /* @__PURE__ */ new Map();
+  const rootOf = (c) => {
+    const dir = c.payload.project_dir || c.payload.cwd;
+    if (!dir) return null;
+    if (!roots.has(dir)) roots.set(dir, escapeHidden(settingsRoot(dir)));
+    return roots.get(dir);
+  };
+  return JSON.stringify({
+    todo: { id, title: escapeHidden(todo.title), status: todo.status },
+    calls: calls.map((c) => {
+      let rule = null;
+      let ruleProblem = null;
+      try {
+        rule = escapeHidden(ruleFor(c.toolName, c.toolInput));
+      } catch (err) {
+        ruleProblem = escapeHidden(err.message);
+      }
+      return {
+        signal_id: c.signal.id,
+        session_id: escapeHidden(c.sessionId),
+        agent: escapeHidden(c.payload.agent ?? ""),
+        tool_name: escapeHidden(c.toolName),
+        created_at: c.signal.created_at,
+        call: fullCall(c.toolName, c.toolInput),
+        summary: summarize(c.toolName, c.toolInput),
+        hidden: hiddenCount(hashedInput(c.toolName, c.toolInput)),
+        cut: c.cut,
+        retryable: c.payload.retryable !== false,
+        rule,
+        rule_problem: ruleProblem,
+        problem: c.problem ?? null,
+        once_refusal: escapeHidden(retryRefusal(id, c) ?? onceRefusal(id, c) ?? "") || null,
+        settings_root: rootOf(c),
+        choice: `C${keys.indexOf(callKey(c)) + 1}`
+      };
+    }),
+    distinct: keys.length
+  });
+}
+function liveGrants(now) {
+  return store.grants.active().filter((g) => !g.one_shot || g.created_at > now - ONE_SHOT_MAX_AGE_MS);
+}
+function formatGrants(grants, now) {
+  if (!grants.length) return "No active grants.";
+  return grants.map((g) => {
+    const min = Math.max(0, Math.floor((now - g.created_at) / 6e4));
+    const todo = g.todo_id === null ? "" : `  T${g.todo_id}`;
+    const session = g.session_id ? `  session ${g.session_id.slice(0, 8)}` : "";
+    return g.one_shot ? `G${g.id}  once  ${g.tool_name} ${g.call}${todo}${session}  (${min} min ago)` : `G${g.id}  always  ${g.rule}${todo}  ${g.project_dir}  (${min} min ago${g.preexisting ? ", was already there" : ""})`;
+  }).join("\n");
 }
 try {
   switch (values.help ? "help" : command) {
@@ -1169,15 +7631,15 @@ ${formatMembers(store.members(room.id), room)}`
     case "watch": {
       let room = findRoom(roomId);
       const id = room.id;
-      const last = values.all ? void 0 : count(values.last, "--last") ?? 20;
+      const last = values.all ? void 0 : count2(values.last, "--last") ?? 20;
       console.log(
         pretty ? `${prettyHeader(room, store.members(id), prettyOptions(room))}` : `${formatBrief(room)}
 `
       );
       const print = printer(room);
-      const history = store.messages(id);
-      let lastId = last === void 0 ? 0 : history.at(-last - 1)?.id ?? 0;
-      if (last === 0) lastId = history.at(-1)?.id ?? 0;
+      const history2 = store.messages(id);
+      let lastId = last === void 0 ? 0 : history2.at(-last - 1)?.id ?? 0;
+      if (last === 0) lastId = history2.at(-1)?.id ?? 0;
       let lastTurn = null;
       for (; ; ) {
         for (const m of store.messages(id, lastId)) {
@@ -1208,14 +7670,35 @@ Room is ${room.status}.`);
     }
     case "log": {
       const room = findRoom(roomId);
-      const messages = store.messages(room.id, count(values.after, "--after") ?? 0);
-      const last = count(values.last, "--last");
-      const shown = last === void 0 ? messages : messages.slice(Math.max(0, messages.length - last));
+      const messages = store.messages(room.id, count2(values.after, "--after") ?? 0);
+      const last = count2(values.last, "--last");
+      const shown2 = last === void 0 ? messages : messages.slice(Math.max(0, messages.length - last));
       if (values.json) {
-        console.log(JSON.stringify(shown));
+        console.log(JSON.stringify(shown2));
         break;
       }
-      shown.forEach(printer(room));
+      shown2.forEach(printer(room));
+      break;
+    }
+    case "search": {
+      const query = need([roomId, ...rest].filter(Boolean).join(" ") || void 0, "<query>");
+      const room = values.room ? findRoom(values.room) : void 0;
+      const hits = store.search(query, {
+        roomId: room?.id,
+        limit: count2(values.last, "--last") ?? 20
+      });
+      console.log(
+        values.json ? JSON.stringify(hits) : formatHits(
+          hits.map((h) => ({ ...h, snippet: stripControl(h.snippet) })),
+          { query, roomId: room?.id }
+        )
+      );
+      break;
+    }
+    case "usage": {
+      const room = roomId ? findRoom(roomId) : void 0;
+      const report = store.usage(room?.id, count2(values.days, "--days") || 7);
+      console.log(values.json ? JSON.stringify(report) : formatUsage(report));
       break;
     }
     case "remove": {
@@ -1241,14 +7724,287 @@ Room is ${room.status}.`);
       }
       break;
     }
+    case "serve": {
+      await runServe(store, {
+        host: values.host,
+        port: values.port,
+        newToken: values["new-token"]
+      });
+      break;
+    }
+    case "signal": {
+      refuseReserved({ source: values.source, key: values.key });
+      const signal = store.signal({
+        source: values.source ?? (process.env.MUSTER_AGENT ? `agent:${process.env.MUSTER_AGENT}` : "human"),
+        text: need([roomId, ...rest].filter(Boolean).join(" ") || void 0, "<text>"),
+        key: values.key,
+        priority: values.priority,
+        room_id: values.room ? findRoom(values.room).id : void 0,
+        payload: values.payload,
+        resolves: values.resolves
+      });
+      console.log(signal.todo_id === null ? `S${signal.id}` : `S${signal.id} \u2192 T${signal.todo_id}`);
+      break;
+    }
+    case "inbox": {
+      if (roomId === "act") {
+        const [ref, action, ...words] = rest;
+        console.log(inboxAct(ref, action, words.join(" ").trim()));
+        break;
+      }
+      if (roomId === "show") {
+        console.log(values.json ? showBlockedJson(rest[0]) : showBlocked(rest[0]));
+        break;
+      }
+      if (roomId === "grants" && rest[0] === "remove") {
+        const gid = Number(/^G?(\d+)$/i.exec(rest[1] ?? "")?.[1]);
+        if (!gid) throw new Error(`Give the grant as G<n>, not "${rest[1] ?? ""}".`);
+        const grant = store.grants.get(gid);
+        if (!grant) throw new Error(`No grant G${gid}.`);
+        if (grant.removed_at !== null) throw new Error(`G${gid} no longer holds.`);
+        const left = removeGrant(store, gid);
+        console.log(
+          grant.one_shot ? `G${gid} removed: its call is no longer allowed` : left ? `G${gid} removed: ${grant.rule} left ${join13(grant.project_dir, ".claude", "settings.local.json")}` : `G${gid} removed; ${grant.rule} stays in the file (it was there before Muster, or another grant needs it)`
+        );
+        break;
+      }
+      if (roomId === "grants") {
+        if (rest.length)
+          throw new Error(`Unknown grants command "${rest[0]}": use remove G<n>, or nothing.`);
+        const now = Date.now();
+        const grants = liveGrants(now);
+        console.log(values.json ? JSON.stringify(grants) : formatGrants(grants, now));
+        break;
+      }
+      if (roomId === "tick") {
+        const now = Date.now();
+        console.log(formatTick(tick(store, { now, force: Boolean(values.force) }), now));
+        break;
+      }
+      if (roomId === "timer") {
+        const action = rest[0] ?? "";
+        if (!TIMER_ACTIONS.includes(action))
+          throw new Error(`Unknown timer action "${action}": use install, remove or status.`);
+        const raw = values.interval ?? String(DEFAULT_INTERVAL_SEC);
+        const intervalSec = checkInterval(/^\d+$/.test(raw) ? Number(raw) : Number.NaN, raw);
+        const lines = timer(
+          action,
+          {
+            yes: Boolean(values.yes),
+            nodePath: values.node ? resolve3(values.node) : process.execPath,
+            // this CLI as it was invoked, made absolute but not resolved: a symlink such as ~/.local/bin/muster
+            // outlives the versioned plugin folder it points into
+            cliPath: resolve3(values.cli ?? process.argv[1] ?? ""),
+            intervalSec,
+            musterHome: process.env.MUSTER_HOME ? resolve3(process.env.MUSTER_HOME) : void 0
+          },
+          realSystem()
+        );
+        console.log(lines.join("\n"));
+        break;
+      }
+      if (roomId === "config") {
+        const [name = "", value, ...extra] = rest;
+        if (extra.length) throw new Error(`inbox config ${name} takes at most one value.`);
+        const settings = {
+          "session-asks": {
+            get: () => store.sessionAsksMode(),
+            set: (v) => store.setSessionAsksMode(v)
+          },
+          "codex-permission-owner": {
+            get: () => store.codexPermissionOwner(),
+            set: (v) => store.setCodexPermissionOwner(v)
+          }
+        };
+        const known = Object.hasOwn(settings, name) ? settings[name] : void 0;
+        if (!known)
+          throw new Error(
+            `Unknown inbox setting "${name}": use ${Object.keys(settings).join(" or ")}.`
+          );
+        if (value !== void 0) requireOwner(`inbox config ${name}`, process.env);
+        console.log(value === void 0 ? known.get() : known.set(value));
+        break;
+      }
+      if (roomId)
+        throw new Error(
+          `Unknown inbox command "${roomId}": use act, show, grants, tick, timer, config, or nothing.`
+        );
+      const todos = store.todosList({ all: Boolean(values.all) });
+      const untriaged = store.untriaged();
+      console.log(
+        values.json ? JSON.stringify({ todos, untriaged }) : formatTodos(todos, untriaged, Date.now())
+      );
+      break;
+    }
+    case "answers": {
+      const verb = roomId;
+      requireOwner(`answers${verb ? ` ${verb}` : ""}`, process.env);
+      if (verb === void 0) {
+        const list = store.answersRecent();
+        if (values.json) console.log(JSON.stringify(list));
+        else if (!list.length) console.log("No answers in the last 7 days.");
+        else
+          for (const a of list)
+            console.log(
+              `${a.delivery_id}  T${a.todo_id}  ${a.kind} \u2192 ${a.agent || "?"}  ${a.channel}  ${a.state}${a.why ? ` (${a.why})` : ""}  ${localStamp(a.updated_at)}`
+            );
+        break;
+      }
+      if (verb === "pending") {
+        console.log(JSON.stringify(store.answersPending()));
+        break;
+      }
+      const [delivery = "", state = "", ...extra] = rest;
+      const takesState = verb === "delivery";
+      if (!delivery || extra.length || !takesState && state)
+        throw new Error(`Usage: muster answers ${verb} <id>${takesState ? " <state>" : ""}.`);
+      if (verb === "claim") {
+        if (!store.answerClaim(delivery)) throw new Error(`${delivery} is not pending.`);
+        console.log("claimed");
+      } else if (verb === "release") {
+        store.answerRelease(delivery, values.why ?? "");
+        console.log(`${delivery} pending`);
+      } else if (verb === "delivery") {
+        if (!ANSWER_REPORTS.includes(state))
+          throw new Error(`Usage: muster answers delivery <id> <${ANSWER_REPORTS.join("|")}>.`);
+        console.log(`${delivery} ${store.answerReport(delivery, state, values.why ?? "").state}`);
+      } else
+        throw new Error(
+          `Unknown answers command "${verb}": use pending, claim, release or delivery.`
+        );
+      break;
+    }
+    case "asks": {
+      if (roomId === "ingest") {
+        console.log(formatIngest(ingestSpool({ home: dirname9(dbPath()), store })));
+        break;
+      }
+      const home = dirname9(dbPath());
+      if (roomId === "promote") {
+        const extension = values["status-json"] ? readExtensionStatus(values["status-json"]) : {};
+        const res = asksRound(store, { home, extension, promoteOnly: true });
+        console.log(`${res.promoted.length} promoted`);
+        break;
+      }
+      if (roomId === "resolve") {
+        const [sid = "", ...extra] = rest;
+        if (!sid || extra.length)
+          throw new Error("Usage: muster asks resolve <session> --generation <id>.");
+        const generation = values.generation;
+        if (!generation)
+          throw new Error("asks resolve needs --generation <id>: the turn the owner answered.");
+        requireOwner("asks resolve", process.env);
+        const live = () => store.askRequests(sid).filter((r) => r.status === "live").length;
+        const done = withAsksLock(
+          home,
+          store,
+          () => {
+            const before = live();
+            store.askEvent(sid, "Resolve", Date.now(), { generation });
+            healMarkers(home, store);
+            return before - live();
+          },
+          { waitMs: 5e3 }
+        );
+        if (done.busy) throw new Error("A session-ask ingester is running; try again in a moment.");
+        console.log(`${done.value} resolved`);
+        break;
+      }
+      if (roomId === "reply") {
+        const [sid = "", ...words] = rest;
+        if (!sid)
+          throw new Error(
+            "Usage: muster asks reply <session> --epoch N [--request ID] [--channel C] < reply.txt."
+          );
+        if (words.length)
+          throw new Error(
+            "asks reply takes the reply on stdin, never in its arguments, which other processes can read."
+          );
+        if (values.epoch === void 0 || !/^\d+$/.test(values.epoch))
+          throw new Error("asks reply needs --epoch N: the epoch of the ask you answered.");
+        requireOwner("asks reply", process.env);
+        const text = readFileSync10(0, "utf8").trim();
+        if (!text) throw new Error("asks reply needs the reply on stdin.");
+        const sent = store.askReply(sid, {
+          epoch: Number(values.epoch),
+          request: values.request,
+          text,
+          channel: values.channel ?? "queue"
+        });
+        console.log(sent.delivery_id);
+        break;
+      }
+      if (roomId === "delivery") {
+        const [id = "", state = "", ...extra] = rest;
+        if (!id || !state || extra.length)
+          throw new Error(`Usage: muster asks delivery <id> <${DELIVERY_STATES.join("|")}>.`);
+        if (!DELIVERY_STATES.includes(state))
+          throw new Error(`state must be one of ${DELIVERY_STATES.join(", ")}.`);
+        requireOwner("asks delivery", process.env);
+        console.log(`${id} ${store.askDelivery(id, state)}`);
+        break;
+      }
+      if (roomId === "show") {
+        const [sid = "", ...extra] = rest;
+        if (!sid || extra.length) throw new Error("Usage: muster asks show <session> [--json].");
+        const view = store.askView(sid);
+        if (values.json) console.log(JSON.stringify(view));
+        else console.log(view ? formatAskView(view) : "no live asks");
+        break;
+      }
+      throw new Error(
+        `Unknown asks command "${roomId ?? ""}": use ingest, promote, resolve, reply, delivery or show.`
+      );
+    }
     case "state": {
       let last = "";
       do {
-        const now = JSON.stringify(roomState(store));
+        const rooms = roomState(store);
+        const now = JSON.stringify(
+          values.locks || values.inbox ? {
+            rooms,
+            ...values.locks ? { locks: store.locks.list() } : {},
+            ...values.inbox ? { inbox: inboxState(store, { all: Boolean(values.all) }) } : {}
+          } : rooms
+        );
         if (now !== last) console.log(now);
         last = now;
         if (values.watch) await sleep2(1e3);
       } while (values.watch);
+      break;
+    }
+    case "lock": {
+      if (values.list) {
+        const locks = store.locks.list();
+        console.log(values.json ? JSON.stringify(locks) : formatLocks(locks, Date.now()));
+        break;
+      }
+      const name = need(roomId, "<name>");
+      if (values.break) {
+        const holder = store.locks.breakHolder(name);
+        console.log(
+          holder ? `Broke ${name}: it was held by ${holder.who}${holder.why ? ` (${holder.why})` : ""}, pid ${holder.pid}. That process still runs; stop it by its pid if it hangs.` : `Nobody holds ${name}.`
+        );
+        break;
+      }
+      const end = tokens.find((t) => t.kind === "option-terminator")?.index ?? Infinity;
+      const command2 = tokens.flatMap(
+        (t) => t.kind === "positional" && t.index > end ? [t.value] : []
+      );
+      if (!command2.length) throw new Error(`Give the command to run after --.
+
+${USAGE}`);
+      const who2 = values.who ?? process.env.MUSTER_AGENT;
+      if (!who2) throw new Error("Say who takes the lock: --who <agent-id>, or set $MUSTER_AGENT.");
+      const code = await runLocked(store.locks, {
+        name,
+        who: who2,
+        why: values.why ?? "",
+        command: command2,
+        log: (line) => console.error(line),
+        pollMs: Number(process.env.MUSTER_LOCK_POLL_MS ?? 1e3)
+      });
+      process.exitCode = code;
       break;
     }
     default:
@@ -1258,4 +8014,23 @@ Room is ${room.status}.`);
 } catch (err) {
   console.error(err.message);
   process.exit(1);
+}
+function readExtensionStatus(file) {
+  const parsed = JSON.parse(readFileSync10(file, "utf8"));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error(`--status-json ${file}: expected an object of sessions.`);
+  const out = {};
+  for (const [sid, v] of Object.entries(parsed))
+    out[sid] = {
+      waiting: Boolean(v && typeof v === "object" && v.waiting === true)
+    };
+  return out;
+}
+function formatAskView(view) {
+  const lines = [`${view.agent} (${view.client}) ${view.session_id}, turn ${view.generation}`];
+  for (const r of view.requests)
+    lines.push(`live ${r.kind} ${r.request_id}: ${stripControl(r.question || r.tool || r.detail)}`);
+  if (view.more) lines.push(`and ${view.more} more`);
+  if (view.candidate) lines.push(`text candidate since ${localStamp(view.candidate.at)}`);
+  return lines.join("\n");
 }

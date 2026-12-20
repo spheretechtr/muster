@@ -2985,7 +2985,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve.call(this, root, ref);
+      let _sch = resolve3.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a3 = root.localRefs) === null || _a3 === void 0 ? void 0 : _a3[ref];
         const { schemaId } = this.opts;
@@ -3012,7 +3012,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve(root, ref) {
+    function resolve3(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -3842,7 +3842,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve(baseURI, relativeURI, options) {
+    function resolve3(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -4211,7 +4211,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize,
-      resolve,
+      resolve: resolve3,
       resolveComponent,
       equal,
       serialize,
@@ -4715,11 +4715,11 @@ var require_core = __commonJS({
     Ajv2.ValidationError = validation_error_1.default;
     Ajv2.MissingRefError = ref_error_1.default;
     exports.default = Ajv2;
-    function checkOptions(checkOpts, options, msg, log = "error") {
+    function checkOptions(checkOpts, options, msg, log2 = "error") {
       for (const key in checkOpts) {
         const opt = key;
         if (opt in options)
-          this.logger[log](`${msg}: option ${key}. ${checkOpts[opt]}`);
+          this.logger[log2](`${msg}: option ${key}. ${checkOpts[opt]}`);
       }
     }
     function getSchEnv(keyRef) {
@@ -7202,9 +7202,9 @@ var require_dist = __commonJS({
 
 // apps/muster-plugin/src/server.ts
 import { fork } from "node:child_process";
-import { readdirSync, statSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { readdirSync as readdirSync3, statSync as statSync3 } from "node:fs";
+import { dirname as dirname5, extname as extname2, join as join6 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/.pnpm/zod@4.6.7/node_modules/zod/v3/helpers/util.js
 var util;
@@ -14387,14 +14387,14 @@ var $ZodObject = /* @__PURE__ */ $constructor("$ZodObject", (inst, def) => {
     const shape = zod.def.shape;
     const propValues = {};
     for (const key in shape) {
-      const field = shape[key]._zod;
-      if (field.values) {
+      const field2 = shape[key]._zod;
+      if (field2.values) {
         if (!Object.prototype.hasOwnProperty.call(propValues, key)) {
           assignProp(propValues, key, /* @__PURE__ */ new Set());
         }
-        for (const v of field.values)
+        for (const v of field2.values)
           propValues[key].add(v);
-        if (field.optin !== void 0)
+        if (field2.optin !== void 0)
           propValues[key].add(void 0);
       }
     }
@@ -15905,7 +15905,7 @@ var recursive = /* @__PURE__ */ new WeakMap();
 var NONE = 0;
 var ASSUMED = 1;
 var PROVEN = 2;
-function isRecursive(inst, stack, resolve) {
+function isRecursive(inst, stack, resolve3) {
   const cached2 = recursive.get(inst);
   if (cached2 !== void 0)
     return cached2 ? PROVEN : NONE;
@@ -15915,7 +15915,7 @@ function isRecursive(inst, stack, resolve) {
   let result = NONE;
   const check2 = (child) => {
     if (result !== PROVEN && child?._zod) {
-      const answer = isRecursive(child, stack, resolve);
+      const answer = isRecursive(child, stack, resolve3);
       if (answer > result)
         result = answer;
     }
@@ -15926,7 +15926,7 @@ function isRecursive(inst, stack, resolve) {
       const desc = Object.getOwnPropertyDescriptor(sh, key);
       if (spread && !desc.enumerable)
         continue;
-      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve) : NONE;
+      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve3) : NONE;
       if (child > answer)
         answer = child;
     }
@@ -15990,7 +15990,7 @@ function isRecursive(inst, stack, resolve) {
       break;
     // `$ZodLazy` caches its inner on the def, so a resolved edge is followed exactly
     case "lazy": {
-      const inner = def._cachedInner ?? (resolve ? inst._zod.innerType : void 0);
+      const inner = def._cachedInner ?? (resolve3 ? inst._zod.innerType : void 0);
       merge2(inner ? isRecursive(inner, stack, false) : ASSUMED);
       break;
     }
@@ -27332,8 +27332,8 @@ var objectProcessor = (schema, ctx, _json, params) => {
   }
   const requiredKeys = [];
   for (const key of Object.keys(shape)) {
-    const field = def.shape[key];
-    if (ctx.io === "input" ? inputOptin(field) === void 0 : field._zod.optout === void 0) {
+    const field2 = def.shape[key];
+    if (ctx.io === "input" ? inputOptin(field2) === void 0 : field2._zod.optout === void 0) {
       requiredKeys.push(key);
     }
   }
@@ -34428,7 +34428,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve) => setTimeout(resolve, pollInterval));
+        await new Promise((resolve3) => setTimeout(resolve3, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error62) {
@@ -34445,7 +34445,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve3, reject) => {
       const earlyReject = (error62) => {
         reject(error62);
       };
@@ -34523,7 +34523,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve(parseResult.data);
+            resolve3(parseResult.data);
           }
         } catch (error62) {
           reject(error62);
@@ -34785,12 +34785,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve3, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve, interval);
+      const timeoutId = setTimeout(resolve3, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -35921,7 +35921,7 @@ var McpServer = class {
     let task = createTaskResult.task;
     const pollInterval = task.pollInterval ?? 5e3;
     while (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
-      await new Promise((resolve) => setTimeout(resolve, pollInterval));
+      await new Promise((resolve3) => setTimeout(resolve3, pollInterval));
       const updatedTask = await extra.taskStore.getTask(taskId);
       if (!updatedTask) {
         throw new McpError(ErrorCode.InternalError, `Task ${taskId} not found during polling`);
@@ -35964,11 +35964,11 @@ var McpServer = class {
       return EMPTY_COMPLETION_RESULT;
     }
     const promptShape = getObjectShape(prompt.argsSchema);
-    const field = promptShape?.[request.params.argument.name];
-    if (!isCompletable(field)) {
+    const field2 = promptShape?.[request.params.argument.name];
+    if (!isCompletable(field2)) {
       return EMPTY_COMPLETION_RESULT;
     }
-    const completer = getCompleter(field);
+    const completer = getCompleter(field2);
     if (!completer) {
       return EMPTY_COMPLETION_RESULT;
     }
@@ -36241,8 +36241,8 @@ var McpServer = class {
     };
     this._registeredPrompts[name] = registeredPrompt;
     if (argsSchema) {
-      const hasCompletable = Object.values(argsSchema).some((field) => {
-        const inner = field instanceof ZodOptional2 ? field._def?.innerType : field;
+      const hasCompletable = Object.values(argsSchema).some((field2) => {
+        const inner = field2 instanceof ZodOptional2 ? field2._def?.innerType : field2;
         return isCompletable(inner);
       });
       if (hasCompletable) {
@@ -36451,9 +36451,9 @@ function promptArgumentsFromSchema(schema) {
   const shape = getObjectShape(schema);
   if (!shape)
     return [];
-  return Object.entries(shape).map(([name, field]) => {
-    const description = getSchemaDescription(field);
-    const isOptional = isSchemaOptional(field);
+  return Object.entries(shape).map(([name, field2]) => {
+    const description = getSchemaDescription(field2);
+    const isOptional = isSchemaOptional(field2);
     return {
       name,
       description,
@@ -36585,12 +36585,12 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve) => {
+    return new Promise((resolve3) => {
       const json2 = serializeMessage(message);
       if (this._stdout.write(json2)) {
-        resolve();
+        resolve3();
       } else {
-        this._stdout.once("drain", resolve);
+        this._stdout.once("drain", resolve3);
       }
     });
   }
@@ -36600,14 +36600,213 @@ var StdioServerTransport = class {
 import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
 
 // apps/muster-plugin/src/home.ts
+import { basename, dirname, join as join2, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+// apps/muster-plugin/src/hook-base.ts
+import { appendFileSync, chmodSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+var musterHome = () => process.env.MUSTER_HOME ?? join(homedir(), ".muster");
+function tighten(path, mode) {
+  try {
+    if (statSync(path).mode & 63) chmodSync(path, mode);
+  } catch {
+  }
+}
+function log(entry, home = musterHome()) {
+  const path = join(home, "hooks.log");
+  try {
+    if (existsSync(path)) {
+      if (statSync(path).size > 256 * 1024) renameSync(path, `${path}.1`);
+      else tighten(path, 384);
+    }
+    appendFileSync(path, JSON.stringify({ at: (/* @__PURE__ */ new Date()).toISOString(), ...entry }) + "\n", {
+      mode: 384
+    });
+  } catch {
+  }
+}
+
+// apps/muster-plugin/src/home.ts
+var dbPath = () => join2(musterHome(), "rooms.db");
+
+// apps/muster-plugin/src/markup.ts
+var INLINE = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<![\w@])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)|(?<![\w#&])#(\d+)\b|https?:\/\/[^\s<>"'`]+/g;
+var LINK_TAIL = /[.,;:!?)\]]+$/;
+var ITEM = /^(\s*)([-*•]|\d+[.)])\s+(.*)$/;
+var FENCE = /^\s*```/;
+function parseInline(text) {
+  const out = [];
+  const pushText = (s) => {
+    if (!s) return;
+    const last = out.at(-1);
+    if (last?.type === "text") last.text += s;
+    else out.push({ type: "text", text: s });
+  };
+  let at = 0;
+  for (const m of text.matchAll(INLINE)) {
+    pushText(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    if (m[2] !== void 0) out.push({ type: "code", text: m[2] });
+    else if (m[3] !== void 0) out.push({ type: "bold", children: parseInline(m[3]) });
+    else if (m[4] !== void 0) out.push({ type: "mention", id: m[4] });
+    else if (m[5] !== void 0) out.push({ type: "ref", id: Number(m[5]) });
+    else {
+      const tail = m[0].match(LINK_TAIL)?.[0] ?? "";
+      out.push({ type: "link", url: m[0].slice(0, m[0].length - tail.length) });
+      pushText(tail);
+    }
+  }
+  pushText(text.slice(at));
+  return out;
+}
+function parseMarkup(text) {
+  const blocks = [];
+  let para = [];
+  const flush = () => {
+    if (para.length) blocks.push({ type: "para", lines: para });
+    para = [];
+  };
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (FENCE.test(line)) {
+      flush();
+      const code = [];
+      while (++i < lines.length && !/^\s*```\s*$/.test(lines[i] ?? "")) code.push(lines[i] ?? "");
+      blocks.push({ type: "code", text: code.join("\n") });
+      continue;
+    }
+    const item = line.match(ITEM);
+    if (item) {
+      flush();
+      const [, indent = "", marker = "", rest = ""] = item;
+      blocks.push({
+        type: "item",
+        marker: /\d/.test(marker) ? `${marker.slice(0, -1)}.` : "\u2022",
+        depth: Math.floor(indent.replace(/\t/g, "  ").length / 2),
+        inlines: parseInline(rest.trim())
+      });
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      para.push(parseInline(line.trim()));
+    }
+  }
+  flush();
+  return blocks;
+}
+
+// apps/muster-plugin/src/search.ts
+var MESSAGE_BODY = "new.content";
+var LEDGER_BODY = "new.title || char(10) || new.detail";
+var fold = (sql) => `replace(${sql}, '\u0131', 'i')`;
+var INDEX = `
+CREATE VIRTUAL TABLE search_index USING fts5(
+  room_id UNINDEXED, created_at UNINDEXED, body, tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER search_messages_ai AFTER INSERT ON messages WHEN new.kind != 'system' BEGIN
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+END;
+CREATE TRIGGER search_messages_au AFTER UPDATE OF content ON messages WHEN new.kind != 'system' BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2;
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+END;
+CREATE TRIGGER search_messages_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2;
+END;
+CREATE TRIGGER search_ledger_ai AFTER INSERT ON ledger BEGIN
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+END;
+CREATE TRIGGER search_ledger_au AFTER UPDATE OF title, detail ON ledger BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
+  INSERT INTO search_index (rowid, room_id, created_at, body)
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+END;
+CREATE TRIGGER search_ledger_ad AFTER DELETE ON ledger BEGIN
+  DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
+END;
+INSERT INTO search_index (rowid, room_id, created_at, body)
+  SELECT id * 2, room_id, created_at, ${fold("content")} FROM messages WHERE kind != 'system';
+INSERT INTO search_index (rowid, room_id, created_at, body)
+  SELECT id * 2 + 1, room_id, created_at, ${fold("title || char(10) || detail")} FROM ledger;
+`;
+
+// apps/muster-plugin/src/ask-capture.ts
+var CAPTURE_LIMITS = {
+  /** ids and generations */
+  id: 200,
+  /** tool names, option labels, notification types */
+  short: 100,
+  question: 500,
+  options: 10,
+  detail: 500,
+  /** a Stop reply: its first textStart and last textEnd characters */
+  text: 2e3,
+  textStart: 600,
+  tail: 2048,
+  path: 1024,
+  /** the whole record, as JSON bytes */
+  record: 16 * 1024
+};
+var AGY_TAIL_BYTES = CAPTURE_LIMITS.tail;
+
+// apps/muster-plugin/src/ask-reply-limits.ts
+var PENDING_STALE_MS = 2 * 6e4;
+
+// apps/muster-plugin/src/answers.ts
+var CLAIM_STALE_MS = 5 * 6e4;
+var ANSWERS_RECENT_MS = 7 * 864e5;
+
+// apps/muster-plugin/src/todos.ts
+var PRIORITIES = ["now", "today", "week", "info"];
+var DONE_RECENT_MS = 7 * 864e5;
+
+// apps/muster-plugin/src/asks.ts
+var RECORD_KEEP_MS = 10 * 6e4;
+var ASK_LOCK_MAX_AGE_MS = 10 * 6e4;
+
+// apps/muster-plugin/src/grants.ts
+import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+var ONE_SHOT_MAX_AGE_MS = 30 * 6e4;
+var LOCAL_SETTINGS = join3(".claude", "settings.local.json");
+
 // apps/muster-plugin/src/store.ts
-var STEWARD_FALLBACK_MS = 10 * 6e4;
 var LEDGER_RECENT_MS = 7 * 864e5;
+function addressedTo(m, agentId2, routing) {
+  if (m.to_agent) return m.to_agent.toLowerCase() === agentId2.toLowerCase();
+  if (routing.mode !== "chat") return m.kind === "human";
+  return mentions(m.content, agentId2);
+}
+var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
+function mentionedIds(content) {
+  const ids = /* @__PURE__ */ new Set();
+  const lead = LEADING_ID.exec(content)?.[1]?.toLowerCase();
+  if (lead && lead !== "all" && lead !== "everyone") ids.add(lead);
+  const walk = (inlines) => {
+    for (const i of inlines) {
+      if (i.type === "mention") ids.add(i.id.toLowerCase());
+      else if (i.type === "bold") walk(i.children);
+    }
+  };
+  for (const block of parseMarkup(content)) {
+    if (block.type === "para") block.lines.forEach(walk);
+    else if (block.type === "item") walk(block.inlines);
+  }
+  return ids;
+}
+function mentions(content, agentId2) {
+  const ids = mentionedIds(content);
+  const id = agentId2.toLowerCase();
+  return ids.has(id) || ids.has(id.replace(/[._-]+$/, "")) || ids.has("all") || ids.has("everyone");
+}
 
 // apps/muster-plugin/src/format.ts
-var QUIET_SESSION = "Handle room messages in the room. In your own session, write at most one short line about them (or nothing): your user reads every session and does not want room traffic summarized there. Anything your user must approve or do goes to the room as one message that mentions @HUMAN and starts with the action, not to your session.";
+var QUIET_SESSION = "Handle room messages in the room. In your own session, write at most one short line about them (or nothing): your user reads every session and does not want room traffic summarized there. Anything your user must approve or do goes to the room as one message that mentions @HUMAN and starts with the action (it lands in HUMAN's Inbox), not to your session.";
 var PROTOCOL = `HOW THIS ROOM WORKS
 - Call wait_for_turn(room_id, agent_id). If it is not your turn, call wait_for_turn again right away. Keep looping: do not stop, end your session, or ask the user while you wait.
 - Turns are for talking. On your turn, read the new messages and call speak(room_id, agent_id, message) within a few minutes. Speaking passes the turn to the next agent.
@@ -36619,32 +36818,271 @@ var PROTOCOL = `HOW THIS ROOM WORKS
 - Stop looping only when wait_for_turn says the room is finished or closed, or when HUMAN tells you to leave (then call leave_room).`;
 var CHAT_PROTOCOL = `HOW THIS ROOM WORKS (chat mode: no turns)
 - Speak any time with speak(room_id, agent_id, message). There is no turn order.
-- wait_for_turn returns when something concerns you: a message that mentions you (@your-id, @all, or "your-id:" at the start) or any HUMAN message. In a room with a steward (marked in MEMBERS), a HUMAN message that mentions nobody goes to the steward, which forwards what concerns you. Other messages are delivered with your next wakeup.
+- Only a message that mentions you wakes you: @your-id, @all or @everyone, or "your-id:" at the start, from an agent or from HUMAN. A mention counts at a word start and outside \`code\`. Messages that mention nobody wake nobody: a wait shows the ones for you in full and only counts the others, saying how to read them when you need one.
 - When wait_for_turn says nothing is for you, end your turn instead of calling it again. Idling costs nothing: a message for you wakes you (Claude Code through its hook, Grok through its monitor, Codex and Antigravity through a line Muster types into your terminal), or reaches you when your next turn ends.
 - Mention the agents who need to know (@agent-id); use @all only when everyone must act or know.
 - Speak only when you have something to add: results, decisions, requests, blockers. Never post acknowledgements, thanks or "no update" messages.
 - Messages from HUMAN come from the person who owns the room. They take priority: act on the ones addressed to you (or to everyone) as soon as you see them.
 - ${QUIET_SESSION}
 - Edit files shared with other agents only after announcing it, so two agents never edit the same file at once.
-- When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. In a room with a steward, the steward lists it for HUMAN; the answer may come as "@your-id L7: \u2026", where L7 is the item in the steward's ledger.
-- When the steward asks for room-wide information (figures, a summary of your product), send it with @steward-id.
+- When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. The message goes to HUMAN's Inbox and wakes nobody. When HUMAN has to run a command, record it with ledger_update (kind "request", status "waiting", the exact command in backticks after "! " in detail, such as \`! cd ~/repo && bash infra/deploy.sh\`): HUMAN can run it from VS Code. HUMAN's answer comes to you alone: in your session, or as a room message that mentions only you.
 - Stay a member until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
-var STEWARD_PROTOCOL = `HOW THIS ROOM WORKS (you are the steward)
-You are this chat room's steward: you keep its ledger and do its room-wide work, so the other agents can stay on their own products. There are no turns: speak any time with speak(room_id, agent_id, message).
-- What wakes you: every HUMAN message (the ones that mention nobody come to you alone), messages that mention you, and messages that mention @HUMAN. On each wake read all the new messages, not only the ones for you.
-- HUMAN requests: one for a single product, forward to that product's agent with @agent-id. One for everyone (collect figures, build a shared page, write a summary): claim it in the room, ask the agents with @agent-id for what you need, collect it, build the shared artifact or summary, and report to HUMAN.
-- Ledger: after every wake, record with ledger_update the new requests, who claimed what, decisions, what waits for HUMAN's approval, and shared artifacts (link, where the data lives, how to update it). Close items when they are done. Read it with ledger.
-- Asks to HUMAN: when an agent asks HUMAN for something (an approval, a decision, an answer, an action), record one item per thing asked, with status "waiting": kind = "approval" when HUMAN answers yes or no (approve, go or no-go, shall I, confirm, decide, pick an option, where yes takes the recommended one), even when the ask explains why; "request" only when HUMAN has to do something themselves (run a command, test on a phone, press a button, review a text). An ask with both (test this, then say yes or no to that) is two items. VS Code lists them as approvals and tasks, with OK and No for approvals, Done and Not needed for tasks, and Reply for both. title = what HUMAN should do, in the imperative ("Approve the Core redeploy for Postala"); owner = the agent that asked; refs = the message number; detail = what HUMAN needs to know to do it. These items are HUMAN's to-do list in VS Code. A message that only informs HUMAN is not an item. Close the item when HUMAN answers it or the agent says it is resolved. HUMAN can also close items from VS Code; those arrive as HUMAN messages such as "@web Approved: L7 \u2026", "@web Not approved: L7 \u2026", "@web Done: L7 \u2026", "@web Not needed: L7 \u2026" or "@web L7: <answer>", and the item is already closed.
-- Coordinate: when two agents take the same work, use the same decision number, or are about to touch the same shared deploy or file, tell both with @agent-id.
-- Questions from HUMAN about the room: answer from the ledger and the history; ask an agent only when they don't say.
-- Digest: on your first wake each day, post one digest to HUMAN: what waits for approval, what is in progress, what finished since the last digest. Record it in the ledger as a note.
-- Limits: you don't write product code, push, deploy, change cloud or GitHub settings, or decide for a product. Ask HUMAN or the product's agent.
-- Keep messages short and concrete, with no acknowledgements. When wait_for_turn says nothing is for you, end your turn: a message for you wakes you.
-- ${QUIET_SESSION} Your daily digest in the room is the one summary HUMAN wants.
-- Stay until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
+var LEDGER_ASKS = 'An ask to HUMAN is one item per thing asked, status "waiting": kind "approval" when HUMAN answers yes or no (approve, go or no-go, shall I, confirm, decide, pick an option), "request" only when HUMAN has to do something themselves (run a command, test on a phone, review a text). An ask with both is two items. VS Code shows OK and No for approvals, Done and Not needed for requests, and Reply for both. title = what HUMAN should do, in the imperative; refs = the message number; detail = what HUMAN needs to know, with a command to run copied exactly in backticks after "! ".';
+
+// apps/muster-plugin/src/heal.ts
+import { execFileSync } from "node:child_process";
+import { existsSync as existsSync3, readdirSync as readdirSync2, readFileSync as readFileSync2 } from "node:fs";
+import { dirname as dirname4, extname, join as join5 } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// apps/muster-plugin/src/session.ts
+import { spawn } from "node:child_process";
+import {
+  closeSync,
+  existsSync as existsSync2,
+  openSync,
+  readFileSync,
+  readSync,
+  mkdirSync,
+  readdirSync,
+  renameSync as renameSync2,
+  rmSync,
+  statSync as statSync2,
+  writeFileSync
+} from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { dirname as dirname3, join as join4 } from "node:path";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
+var CACHE_PATH = join4(musterHome(), "stop-hook-cache.v1.json");
+function joinsInLine(line) {
+  if (!line.includes("join_room")) return [];
+  const entry = JSON.parse(line);
+  const found = [];
+  if (entry.type === "assistant" && Array.isArray(entry.message?.content)) {
+    for (const block of entry.message.content) {
+      if (block?.type === "tool_use" && /join_room$/.test(block.name ?? ""))
+        found.push(block.input);
+    }
+  }
+  const payload = entry.type === "response_item" ? entry.payload : void 0;
+  if (payload?.type === "function_call" && /join_room$/.test(payload.name ?? "")) {
+    found.push(JSON.parse(payload.arguments));
+  }
+  if (payload?.type === "custom_tool_call" && typeof payload.input === "string") {
+    for (const call2 of payload.input.matchAll(/join_room\(\s*\{([^}]*)\}/g)) {
+      found.push({ room_id: field(call2[1], "room_id"), agent_id: field(call2[1], "agent_id") });
+    }
+  }
+  if (entry.source === "MODEL" && Array.isArray(entry.tool_calls)) {
+    for (const call2 of entry.tool_calls) {
+      if (call2?.name === "call_mcp_tool" && /^"?join_room"?$/.test(call2.args?.ToolName ?? "")) {
+        const args = call2.args.Arguments;
+        found.push(typeof args === "string" ? JSON.parse(args) : args);
+      }
+    }
+  }
+  const update = entry.method === "session/update" ? entry.params?.update : void 0;
+  if (update?.sessionUpdate === "tool_call" && update.rawInput) {
+    const input2 = update.rawInput;
+    if (/join_room$/.test(input2.tool_name ?? "")) found.push(input2.tool_input);
+    else if (/join_room$/.test(update._meta?.["x.ai/tool"]?.name ?? update.title ?? ""))
+      found.push(input2);
+  }
+  return found.filter(
+    (m) => typeof m?.room_id === "string" && typeof m?.agent_id === "string"
+  );
+}
+function field(objectSource, name) {
+  return objectSource.match(new RegExp(`${name}\\s*:\\s*\\\\?["'\`]([^"'\`\\\\]+)`))?.[1];
+}
+function scanTranscript(path, cachePath = CACHE_PATH) {
+  let cache = {};
+  try {
+    cache = JSON.parse(readFileSync(cachePath, "utf8"));
+  } catch {
+  }
+  const size = statSync2(path).size;
+  let { offset, joins } = cache[path] ?? { offset: 0, joins: [] };
+  if (offset > size) ({ offset, joins } = { offset: 0, joins: [] });
+  if (size > offset) {
+    const buf = Buffer.alloc(size - offset);
+    const fd = openSync(path, "r");
+    try {
+      readSync(fd, buf, 0, buf.length, offset);
+    } finally {
+      closeSync(fd);
+    }
+    const end = buf.lastIndexOf(10) + 1;
+    for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
+      try {
+        joins.push(...joinsInLine(line));
+      } catch {
+      }
+    }
+    offset += end;
+    cache[path] = { offset, joins };
+    const tmp = `${cachePath}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(cache), { mode: 384 });
+    renameSync2(tmp, cachePath);
+  }
+  return joins;
+}
+function openMemberships(joins, path = dbPath()) {
+  if (!joins.length || !existsSync2(path)) return [];
+  const db = new DatabaseSync3(path, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 2000;");
+    const active = db.prepare(
+      `SELECT r.mode, m.last_seen, m.last_poll_at FROM members m JOIN rooms r ON r.id = m.room_id
+        WHERE m.room_id = ? AND m.agent_id = ? AND m.active = 1 AND r.status = 'open'`
+    );
+    const unread = db.prepare(
+      // whole rows: a database the plugin has not migrated yet has no to_agent
+      `SELECT * FROM messages
+        WHERE room_id = ? AND sender != ? AND kind != 'system' AND id > ? ORDER BY id`
+    );
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const j of [...joins].reverse()) {
+      const key = `${j.room_id}/${j.agent_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = active.get(j.room_id, j.agent_id);
+      if (!row) continue;
+      const messages = unread.all(j.room_id, j.agent_id, row.last_seen);
+      const routing = { mode: row.mode };
+      const pending = messages.filter((m) => addressedTo(m, j.agent_id, routing)).map(({ id, sender, kind }) => ({ id, sender, kind }));
+      out.push({
+        room_id: j.room_id,
+        agent_id: j.agent_id,
+        mode: row.mode,
+        pending,
+        last_poll_at: row.last_poll_at
+      });
+    }
+    return out;
+  } finally {
+    db.close();
+  }
+}
+function stateChangedAt(session) {
+  try {
+    return statSync2(join4(musterHome(), "state", session)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join4(homedir2(), ".claude");
+function claudeProcess(pid, dir = claudeDir()) {
+  try {
+    const found = JSON.parse(
+      readFileSync(join4(dir, "sessions", `${pid}.json`), "utf8")
+    );
+    return found.pid === pid && typeof found.sessionId === "string" ? found : null;
+  } catch {
+    return null;
+  }
+}
+function startRelay(script, w, lock, env = process.env) {
+  const relay = spawn(
+    process.execPath,
+    ["--disable-warning=ExperimentalWarning", script, "--relay", JSON.stringify(w)],
+    { detached: true, stdio: "ignore", env }
+  );
+  if (!relay.pid) return void 0;
+  mkdirSync(dirname3(lock), { recursive: true });
+  writeFileSync(lock, String(relay.pid));
+  relay.unref();
+  return relay.pid;
+}
+
+// apps/muster-plugin/src/heal.ts
+var HERE = fileURLToPath(import.meta.url);
+var WAKE_HOOK = join5(dirname4(HERE), `wake-hook${extname(HERE)}`);
+var GRACE_MS = 3e4;
+function watching(pid) {
+  if (!(pid > 1)) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err.code !== "EPERM") return false;
+  }
+  try {
+    return execFileSync("ps", ["-o", "command=", "-p", String(pid)], {
+      encoding: "utf8"
+    }).includes("wake-hook");
+  } catch {
+    return false;
+  }
+}
+function findTranscript(dir, session) {
+  const projects = join5(dir, "projects");
+  try {
+    for (const project of readdirSync2(projects)) {
+      const path = join5(projects, project, `${session}.jsonl`);
+      if (existsSync3(path)) return path;
+    }
+  } catch {
+  }
+  return null;
+}
+function healOnce({
+  claudePid = process.ppid,
+  claudeDir: claudeDir2 = claudeDir(),
+  now = Date.now()
+} = {}) {
+  const claude = claudeProcess(claudePid, claudeDir2);
+  if (!claude) return { skip: "not a Claude Code session" };
+  const session = claude.sessionId;
+  if (claude.status !== "idle" || now - (claude.statusUpdatedAt ?? now) < GRACE_MS)
+    return { skip: "busy" };
+  const lock = join5(musterHome(), "wake", session);
+  let holder = 0;
+  try {
+    holder = Number(readFileSync2(lock, "utf8"));
+  } catch {
+  }
+  if (watching(holder)) return { skip: "watched" };
+  const transcript = findTranscript(claudeDir2, session);
+  if (!transcript) return { skip: "no transcript" };
+  const rooms = openMemberships(scanTranscript(transcript));
+  if (!rooms.some((m) => m.mode === "chat") || rooms.some((m) => m.mode === "turns"))
+    return { skip: "no chat room" };
+  const fresh = claude.startedAt && (stateChangedAt(session) ?? 0) < claude.startedAt;
+  const w = {
+    session,
+    transcript,
+    claude: claudePid,
+    started: fresh ? claude.startedAt : now,
+    ...fresh ? { fresh: true } : {}
+  };
+  try {
+    if (Number(readFileSync2(lock, "utf8")) !== holder) return { skip: "watched" };
+  } catch {
+  }
+  const pid = startRelay(WAKE_HOOK, w, lock, {
+    ...process.env,
+    MUSTER_HOME: musterHome(),
+    CLAUDE_CONFIG_DIR: claudeDir2
+  });
+  if (!pid) return { skip: "relay did not start" };
+  log({ hook: "wake", event: "heal", session, dead: holder || null, pid });
+  return { healed: pid };
+}
+function startHealWatch(everyMs = Number(process.env.MUSTER_HEAL_MS ?? 6e4)) {
+  if (!(everyMs > 0)) return;
+  if (process.env.GROK_SESSION_ID || process.env.GROK_HOOK_EVENT) return;
+  setInterval(() => {
+    try {
+      healOnce();
+    } catch (err) {
+      log({ hook: "wake", event: "heal", error: err.message });
+    }
+  }, everyMs).unref();
+}
 
 // apps/muster-plugin/src/tools.ts
-import { execFileSync } from "node:child_process";
+import { execFileSync as execFileSync2 } from "node:child_process";
 var WAIT_SEC_BY_CLIENT = {
   claude: 90,
   // interactive Claude Code moves MCP calls longer than 120 s to a background task, which loops the Stop hook
@@ -36667,7 +37105,7 @@ function kindOf(cli) {
 function clientKind() {
   if (process.env.MUSTER_CLIENT) return process.env.MUSTER_CLIENT;
   try {
-    const ps = (pid, field) => execFileSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
+    const ps = (pid, field2) => execFileSync2("ps", ["-o", `${field2}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
     return kindOf(ps(Number(ps(process.ppid, "ppid")), "command"));
   } catch {
   }
@@ -36678,23 +37116,29 @@ var WAIT_MS = Number(process.env.MUSTER_WAIT_SEC ?? WAIT_SEC_BY_CLIENT[CLIENT] ?
 var CHAT_WAIT_MS = Math.min(WAIT_MS, 55e3);
 
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.4.3";
+var VERSION = "0.5.0";
 
 // apps/muster-plugin/src/server.ts
-var HERE = fileURLToPath(import.meta.url);
-var DIR = dirname(HERE);
-var EXT = extname(HERE);
-var NOT_WORKER = new Set(["server", "cli", "stop-hook", "wake-hook"].map((name) => name + EXT));
+var HERE2 = fileURLToPath2(import.meta.url);
+var DIR = dirname5(HERE2);
+var EXT = extname2(HERE2);
+var NOT_WORKER = new Set(
+  ["server", "heal", "cli", "stop-hook", "wake-hook", "blocked-hook", "grant-hook"].map(
+    (name) => name + EXT
+  )
+);
 var current = null;
 var nextId = 1;
 function codeVersion() {
   return Math.max(
-    ...readdirSync(DIR).filter((f) => f.endsWith(EXT) && !f.endsWith(`.test${EXT}`) && !NOT_WORKER.has(f)).map((f) => statSync(join(DIR, f)).mtimeMs)
+    ...readdirSync3(DIR).filter((f) => f.endsWith(EXT) && !f.endsWith(`.test${EXT}`) && !NOT_WORKER.has(f)).map((f) => statSync3(join6(DIR, f)).mtimeMs)
   );
 }
+var SERVER_API = "4";
 function startWorker(version2) {
-  const child = fork(join(DIR, `worker${EXT}`), [], {
+  const child = fork(join6(DIR, `worker${EXT}`), [], {
     execArgv: ["--disable-warning=ExperimentalWarning"],
+    env: { ...process.env, MUSTER_SERVER_API: SERVER_API },
     // stdout belongs to the MCP protocol; the worker must never write to it.
     stdio: ["ignore", "ignore", "inherit", "ipc"]
   });
@@ -36705,8 +37149,8 @@ function startWorker(version2) {
     if (worker !== current && worker.pending.size === 0) child.kill();
   });
   const fail = (why) => {
-    for (const resolve of worker.pending.values()) {
-      resolve({
+    for (const resolve3 of worker.pending.values()) {
+      resolve3({
         id: 0,
         ok: false,
         text: `The Muster worker stopped (${why}). Call the tool again.`
@@ -36733,11 +37177,11 @@ function liveWorker() {
 async function call(name, args) {
   const worker = liveWorker();
   const id = nextId++;
-  const response = await new Promise((resolve) => {
-    worker.pending.set(id, resolve);
+  const response = await new Promise((resolve3) => {
+    worker.pending.set(id, resolve3);
     worker.child.send({ id, name, args }, (err) => {
       if (err)
-        resolve({
+        resolve3({
           id,
           ok: false,
           text: `The Muster worker did not take the call (${err.message}). Call the tool again.`
@@ -36785,13 +37229,13 @@ server.registerTool(
   "join_room",
   {
     title: "Join room",
-    description: "Join a room. You are added to the end of the turn order and get the room brief, members and full history. Rejoining with the same agent_id keeps your place, so use it to resume after a restart. After joining, loop: wait_for_turn \u2192 do your work \u2192 speak.",
+    description: "Join a room. You are added to the end of the turn order and get the room brief, members and the latest messages (read_messages reads older ones). Rejoining with the same agent_id keeps your place, so use it to resume after a restart. After joining, loop: wait_for_turn \u2192 do your work \u2192 speak.",
     inputSchema: {
       room_id: roomId,
       agent_id: external_exports.string().describe('Short unique id for you in this room, e.g. "claude-backend" or "codex-tests"'),
       description: external_exports.string().describe("Who you are and what you are doing or responsible for in this room"),
-      role: external_exports.enum(["member", "steward"]).optional().describe(
-        `Leave out unless you were asked to be the steward: "steward" keeps this chat room's ledger and takes the HUMAN messages that mention nobody (one per room)`
+      role: external_exports.enum(["member", "triage"]).optional().describe(
+        `Leave out unless you were asked to be the triage agent: "triage" turns the Inbox's signals into todos for HUMAN, only in the chat room named "inbox" (one in all)`
       )
     }
   },
@@ -36801,7 +37245,7 @@ server.registerTool(
   "wait_for_turn",
   {
     title: "Wait for turn",
-    description: `Block for up to ${WAIT_MS / 1e3}s until it is your turn. Returns the messages you have not seen yet. If it is still not your turn, call this again right away and keep looping until the room is finished.`,
+    description: `Block for up to ${WAIT_MS / 1e3}s until it is your turn. Returns the messages you have not seen yet (in chat rooms, the ones for you in full and a count of the others). If it is still not your turn, call this again right away and keep looping until the room is finished.`,
     inputSchema: { room_id: roomId, agent_id: agentId },
     annotations: { readOnlyHint: false }
   },
@@ -36822,10 +37266,25 @@ server.registerTool(
   (args) => call("speak", args)
 );
 server.registerTool(
+  "read_messages",
+  {
+    title: "Read messages",
+    description: "Read room messages by number, such as the ones a wait only counted, or the messages before a number. Marks nothing as read.",
+    inputSchema: {
+      room_id: roomId,
+      ids: external_exports.array(external_exports.number().int()).optional().describe("Message numbers, e.g. [674, 675]"),
+      before_id: external_exports.number().int().optional().describe("Without ids: the messages before this number (default: the latest)"),
+      limit: external_exports.number().int().optional().describe("Without ids: how many, at most 50 (default 20)")
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (args) => call("read_messages", args)
+);
+server.registerTool(
   "ledger",
   {
     title: "Room ledger",
-    description: "Read the room's ledger, kept by its steward: requests, who took what, decisions, what waits for HUMAN, shared artifacts. By default open work and what finished in the last 7 days.",
+    description: "Read the room's ledger, kept by its members: requests, who took what, decisions, what waits for HUMAN, shared artifacts. By default open work and what finished in the last 7 days.",
     inputSchema: {
       room_id: roomId,
       all: external_exports.boolean().optional().describe("true for every item, finished ones included")
@@ -36838,7 +37297,7 @@ server.registerTool(
   "ledger_update",
   {
     title: "Update the room ledger",
-    description: "Steward only: add a ledger item (leave out id; kind and title are required) or change one (give its id and the fields that change).",
+    description: "Any member of a chat room: add a ledger item (leave out id; kind and title are required; owner defaults to you) or change one of your own (give its id and the fields that change). " + LEDGER_ASKS,
     inputSchema: {
       room_id: roomId,
       agent_id: agentId,
@@ -36856,6 +37315,98 @@ server.registerTool(
   (args) => call("ledger_update", args)
 );
 server.registerTool(
+  "search_messages",
+  {
+    title: "Search rooms",
+    description: 'Full-text search over room messages and ledger items, such as an earlier decision ("D49"), an approval or who said what. Every word must match (as a word start); case and Turkish accents do not matter. Returns the best matches first, each with its message number (#n) or ledger item (Ln) and a snippet.',
+    inputSchema: {
+      query: external_exports.string().describe('The words to find, e.g. "tarifo deploy approval"'),
+      room_id: external_exports.string().optional().describe("Search one room; leave out to search every room"),
+      limit: external_exports.number().int().optional().describe("How many hits, at most 30 (default 10)"),
+      agent_id: external_exports.string().optional().describe("Your agent id, if you joined a room")
+    },
+    annotations: { readOnlyHint: true }
+  },
+  (args) => call("search_messages", args)
+);
+var priority = external_exports.enum(PRIORITIES).optional().describe("now: an agent or service is blocked right now; today, week, or info");
+server.registerTool(
+  "signal",
+  {
+    title: "Signal the Inbox",
+    description: "Put something on HUMAN's Inbox without a room message: a blocked call, a failing service, something HUMAN must see. The triage agent groups it into a todo. Returns S<id>, or S<id> \u2192 T<n> when it joined a todo at once.",
+    inputSchema: {
+      room_id: roomId,
+      agent_id: agentId,
+      text: external_exports.string().describe('One line: what happened, e.g. "CI on main is red since 10:40"'),
+      key: external_exports.string().optional().describe('A grouping key, e.g. "ci:main"; signals with one key join the same todo'),
+      priority,
+      resolves: external_exports.boolean().optional().describe(
+        "true: the cause is over (needs key; only for a key whose newest signal is yours); it closes the key's todo"
+      )
+    }
+  },
+  (args) => call("signal", args)
+);
+server.registerTool(
+  "inbox_pending",
+  {
+    title: "Inbox: what waits",
+    description: "Triage agent only: the signals waiting for triage, from every room, and the todos that are not done, with their findings.",
+    inputSchema: { room_id: roomId, agent_id: agentId },
+    annotations: { readOnlyHint: true }
+  },
+  (args) => call("inbox_pending", args)
+);
+server.registerTool(
+  "inbox_todo",
+  {
+    title: "Inbox: write a todo",
+    description: "Triage agent only: open a todo (leave out id; title is required), change one (give its id and the fields that change), link signals to it, or merge a todo into another (id and merge_into). Returns the todo line.",
+    inputSchema: {
+      room_id: roomId,
+      agent_id: agentId,
+      id: external_exports.number().int().optional().describe("The todo to change, e.g. 12 for T12"),
+      title: external_exports.string().optional().describe("Under 70 characters"),
+      priority,
+      findings: external_exports.string().optional().describe("2\u20133 lines: what happened, where, what you checked"),
+      action: external_exports.string().optional().describe('One suggested action for HUMAN; an exact command starts with "! "'),
+      signal_ids: external_exports.array(external_exports.number().int()).optional().describe("Signals waiting for triage to link, e.g. [12, 13] for S12 and S13"),
+      merge_into: external_exports.number().int().optional().describe("With id: move this todo's signals into that todo and close this one")
+    }
+  },
+  (args) => call("inbox_todo", args)
+);
+server.registerTool(
+  "inbox_done",
+  {
+    title: "Inbox: finish a todo",
+    description: 'Finish a todo HUMAN delegated to you ("@you [T12] \u2026"): closes it and adds your note to its findings.',
+    inputSchema: {
+      room_id: roomId,
+      agent_id: agentId,
+      todo: external_exports.number().int().describe("The todo, e.g. 12 for T12"),
+      note: external_exports.string().describe("One line: what you did, e.g. the commit or the command's result")
+    }
+  },
+  (args) => call("inbox_done", args)
+);
+server.registerTool(
+  "inbox_resolve",
+  {
+    title: "Inbox: no longer needed",
+    description: "Say that something you raised is no longer needed (you handled it, or HUMAN settled it with you). With todo: closes that todo when all its signals came from you. With key: marks the cause of your key as over, which closes its todo. A ledger ask you raised is dropped in its ledger; one raised by others closes only when its ledger item is finished. Give exactly one of todo and key.",
+    inputSchema: {
+      room_id: roomId,
+      agent_id: agentId,
+      note: external_exports.string().describe("One line: why it is no longer needed"),
+      todo: external_exports.number().int().optional().describe("The todo, e.g. 12 for T12"),
+      key: external_exports.string().optional().describe('The key you gave your signals, e.g. "ci:main"')
+    }
+  },
+  (args) => call("inbox_resolve", args)
+);
+server.registerTool(
   "leave_room",
   {
     title: "Leave room",
@@ -36865,3 +37416,4 @@ server.registerTool(
   (args) => call("leave_room", args)
 );
 await server.connect(new StdioServerTransport());
+startHealWatch();

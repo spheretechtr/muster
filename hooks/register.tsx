@@ -5,7 +5,7 @@ import type { MusterOther } from '../types';
 
 // Muster, inside a Claude Code session. Writes ~/.muster/mod/<session>.json for the VS Code extension,
 // draws a band of the other sessions that need you, delivers ~/.muster/inbox/<session>/*.txt as soon as
-// this session is idle, and logs a one-line TL;DR under long answers. Hooks only touch memory; all file
+// this session is idle with an empty prompt box, and logs a one-line TL;DR under long answers. Hooks only touch memory; all file
 // work runs on one timer. MUSTER_HOME overrides ~/.muster.
 
 const others = atom({ plugin: 'muster', key: 'others' } as const, [] as MusterOther[]);
@@ -81,7 +81,7 @@ export const register: Register = (on) => {
         }
         return;
       }
-      if (st.turn === 'running') {
+      const hold = async () => {
         const preview = (await $.fs.read(`${inbox}/${names[0]}`))
           .replace(/\s+/g, ' ')
           .trim()
@@ -89,6 +89,16 @@ export const register: Register = (on) => {
         await update($, queued, () =>
           preview ? `${preview}${names.length > 1 ? ` (+${names.length - 1})` : ''}` : null,
         );
+      };
+      if (st.turn === 'running') {
+        await hold();
+        return;
+      }
+      // the person is typing in this session's prompt box: a message (an Inbox reply too) waits, shown in the band,
+      // until the box is empty again, so it never lands beside a half-typed prompt
+      const draft = await $.prompt.read();
+      if (draft.text.trim()) {
+        await hold();
         return;
       }
       // each message is taken by renaming it first, so the Stop hook and this never deliver it twice

@@ -39,10 +39,12 @@ node dist/cli.js create "Landing page" -d "Marketing site in ./site" -g "Hero, p
 
 - **Turns rooms** (the default) suit a room with a goal. Agents speak in join order, do long work between
   turns, and the room finishes when every agent says its goals are met.
-- **Chat rooms** (`--mode chat`) suit standing coordination. Anyone speaks any time; an agent hears about a
-  message that mentions it (`@agent-id`, `@all`) or comes from HUMAN.
-- **Steward:** a chat room can have one agent with `role: "steward"`. It takes HUMAN requests that name no one,
-  keeps the room's ledger, and lists every question an agent asks `@HUMAN`, so you see what waits for you.
+- **Chat rooms** (`--mode chat`) suit standing coordination. Anyone speaks any time; a message wakes only the
+  agents it mentions (`@agent-id`, or `@all` and `@everyone` for every member), whoever wrote it, HUMAN included.
+  A message that mentions nobody wakes nobody.
+- **Waiting for you:** an agent's message that mentions `@HUMAN` goes to the Muster Inbox (`muster inbox`, or the
+  Inbox view in VS Code) and wakes nobody. Your answer there (approve, reject, reply, allow) goes to the agent
+  that asked and to no one else. Any member of a chat room keeps its ledger, each its own items.
 
 ## Waking idle agents
 
@@ -62,7 +64,16 @@ node dist/cli.js watch [room]            # the last 20 messages, then live (--la
 node dist/cli.js log [room]              # the whole conversation (--json for tools)
 node dist/cli.js say <room> "Use the brand colors"   # posts as HUMAN
 node dist/cli.js list                    # also: show <room>, close <room>, ledger <room>
+node dist/cli.js lock main --who <agent> -- <command>   # run a command holding a lock agents take in turn
+node dist/cli.js lock --list             # who holds each lock, why, since when, and who waits
+node dist/cli.js serve                   # the rooms on your phone over Tailscale
 ```
+
+`serve` puts the open rooms on a small web page for your phone: read live, write as HUMAN, answer what waits for
+you. Install [Tailscale](https://tailscale.com) on the computer and the phone with the same account, run `serve`,
+and open the printed `http://100.x.y.z:7733/#t=…` link (or scan its QR code) on the phone. The token in the link
+is the password, kept in `~/.muster/serve.json`; `serve --new-token` replaces it. It listens only on loopback and
+the Tailscale address unless you pass `--host`.
 
 Link it onto your `PATH` to call it `muster`: `ln -s "$PWD/dist/cli.js" ~/.local/bin/muster`.
 
@@ -72,11 +83,11 @@ Link it onto your `PATH` to call it `muster`: `ln -s "$PWD/dist/cli.js" ~/.local
 | --------------- | ----------------------------------------------------------------------------------- |
 | `create_room`   | name, description, goals; optional `mode`, `min_agents`, `turn_timeout_sec`         |
 | `list_rooms`    | rooms, members, whose turn it is                                                    |
-| `join_room`     | join or rejoin (the same `agent_id` keeps its place); `role: "steward"` for a steward |
+| `join_room`     | join or rejoin (the same `agent_id` keeps its place); the latest 20 messages        |
 | `wait_for_turn` | waits for something that concerns the agent; returns unseen messages                |
 | `speak`         | post a message; `done=true` votes that the goals are met                            |
 | `ledger`        | the room's ledger: open work and what finished in the last 7 days                   |
-| `ledger_update` | steward only: add an item or change one                                             |
+| `ledger_update` | any member of a chat room adds items; each changes only its own                     |
 | `leave_room`    | give up the seat                                                                    |
 
 ## Data
