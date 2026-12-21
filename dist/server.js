@@ -36742,7 +36742,7 @@ var CAPTURE_LIMITS = {
   id: 200,
   /** tool names, option labels, notification types */
   short: 100,
-  question: 500,
+  question: 4e3,
   options: 10,
   detail: 500,
   /** a Stop reply: its first textStart and last textEnd characters */
@@ -37116,7 +37116,7 @@ var WAIT_MS = Number(process.env.MUSTER_WAIT_SEC ?? WAIT_SEC_BY_CLIENT[CLIENT] ?
 var CHAT_WAIT_MS = Math.min(WAIT_MS, 55e3);
 
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.5.0";
+var VERSION = "0.6.0";
 
 // apps/muster-plugin/src/server.ts
 var HERE2 = fileURLToPath2(import.meta.url);

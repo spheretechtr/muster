@@ -170,7 +170,7 @@ var CAPTURE_LIMITS = {
   id: 200,
   /** tool names, option labels, notification types */
   short: 100,
-  question: 500,
+  question: 4e3,
   options: 10,
   detail: 500,
   /** a Stop reply: its first textStart and last textEnd characters */

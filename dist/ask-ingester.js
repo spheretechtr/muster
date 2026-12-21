@@ -147,7 +147,7 @@ var CAPTURE_LIMITS = {
   id: 200,
   /** tool names, option labels, notification types */
   short: 100,
-  question: 500,
+  question: 4e3,
   options: 10,
   detail: 500,
   /** a Stop reply: its first textStart and last textEnd characters */
@@ -558,6 +558,7 @@ var TODO_SIGNALS_SHOWN = 20;
 var BLOCKED_KEY = "blocked:";
 var ASK_KEY = "ask:";
 var ROOM_ASK_KEY = "room:";
+var STOPPED_KEY = "stopped:";
 var roomAskKey = (roomId, messageId) => `${ROOM_ASK_KEY}${roomId}:#${messageId}`;
 var ROOM_ASK_TEXT_MAX = 2e3;
 var askTodoTitle = (agent) => `@${agent}: session ask`;
@@ -718,20 +719,40 @@ function ensureTodosSchema(db, seed) {
     }
   }
   db.exec(ANSWERS_SCHEMA);
-  for (const sql of TODOS_MIGRATIONS) {
+  for (const step of TODOS_MIGRATIONS) {
+    const { sql, then } = typeof step === "string" ? { sql: step, then: void 0 } : step;
     try {
       db.exec(sql);
     } catch (err) {
       if (!/duplicate column/i.test(err.message)) throw err;
+      continue;
     }
+    if (then) db.exec(then);
   }
 }
 var TODOS_MIGRATIONS = [
   "ALTER TABLE grants ADD COLUMN tool_name TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE grants ADD COLUMN input_hash TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE grants ADD COLUMN call TEXT NOT NULL DEFAULT ''",
-  "ALTER TABLE ask_events ADD COLUMN record TEXT NOT NULL DEFAULT ''"
+  "ALTER TABLE ask_events ADD COLUMN record TEXT NOT NULL DEFAULT ''",
+  // what the owner changed by hand, which the sorting pass leaves alone (phase 2); the owner's snoozes and
+  // delegations from before it count, as only the owner did those
+  {
+    sql: "ALTER TABLE todos ADD COLUMN owner_set INTEGER NOT NULL DEFAULT 0",
+    then: "UPDATE todos SET owner_set = 1 WHERE status IN ('snoozed', 'delegated')"
+  }
 ];
+function isGatedSignal(s) {
+  if (s.source === "human" || s.source === "ledger" || s.ledger_id !== null) return true;
+  if (s.source.startsWith("muster:") || s.source.startsWith(BLOCKED_KEY)) return true;
+  return ["ledger:", ROOM_ASK_KEY, BLOCKED_KEY, ASK_KEY, STOPPED_KEY].some(
+    (p) => s.key.startsWith(p)
+  );
+}
+function gatedTitle(text) {
+  const line = text.split("\n").find((l) => l.trim())?.trim() ?? text.trim();
+  return line.length > 200 ? `${line.slice(0, 199)}\u2026` : line;
+}
 function ledgerKey(item) {
   return `ledger:${item.room_id}:L${item.id}`;
 }
@@ -1024,13 +1045,6 @@ var Todos = class {
       untriaged: this.untriaged().filter((x) => !x.key.startsWith(ASK_KEY))
     };
   }
-  /** How many signals wait for the triage agent: those triageSnapshot shows. */
-  triageCount() {
-    const { n } = this.db.prepare(
-      `SELECT COUNT(*) AS n FROM signals WHERE todo_id IS NULL AND resolves = 0 AND NOT ${ASK_KEY_SQL}`
-    ).get();
-    return n;
-  }
   /**
    * Throws privateRefusal for the first private todo among `todoIds`, else for the first of `signalIds` that is a
    * session ask or belongs to a private todo; an agent tool calls it before it changes anything.
@@ -1082,12 +1096,31 @@ var Todos = class {
           ORDER BY s.id DESC LIMIT 1`
     ).get(key);
   }
-  /** Every blocked-call signal of a todo (blocked-hook.ts), oldest first; not limited to the ones a listing shows. */
+  /**
+   * The live blocked-call signals of a todo (blocked-hook.ts), oldest first; not limited to the ones a listing shows.
+   * A block resolved since (the session went on, or its agent said so) is left out, as are the resolving signals.
+   */
   blockedSignals(todoId) {
     this.todoRow(todoId);
     return this.db.prepare(
-      "SELECT * FROM signals WHERE todo_id = ? AND source LIKE 'blocked:%' ORDER BY created_at, id"
+      `SELECT * FROM signals s
+          WHERE s.todo_id = ? AND s.source LIKE 'blocked:%' AND s.resolves = 0
+            AND NOT EXISTS (SELECT 1 FROM signals r WHERE r.key = s.key AND r.key != '' AND r.resolves = 1 AND r.id > s.id)
+          ORDER BY s.created_at, s.id`
     ).all(todoId);
+  }
+  /**
+   * The live blocked-call signals recorded before `before`, in any todo that is not done or waiting, oldest first
+   * (at most `limit`): the ones the tick may settle from the transcript (blocked-hook.ts, sweepStaleBlocks).
+   */
+  staleBlocked(before, limit = 200) {
+    return this.db.prepare(
+      `SELECT s.* FROM signals s LEFT JOIN todos t ON t.id = s.todo_id
+          WHERE s.source LIKE 'blocked:%' AND s.resolves = 0 AND s.key != '' AND s.created_at < ?
+            AND (s.todo_id IS NULL OR t.status != 'done')
+            AND NOT EXISTS (SELECT 1 FROM signals r WHERE r.key = s.key AND r.resolves = 1 AND r.id > s.id)
+          ORDER BY s.created_at, s.id LIMIT ?`
+    ).all(before, limit);
   }
   /** The signals waiting for triage, oldest first. */
   untriaged() {
@@ -1185,6 +1218,186 @@ var Todos = class {
     this.touch(intoId, now);
     return this.get(intoId);
   }
+  /** Opens a todo for each waiting gated signal (isGatedSignal); returns how many it opened. */
+  openGated() {
+    let opened = 0;
+    for (const s of this.untriaged()) {
+      if (!isGatedSignal(s) || this.signalRow(s.id).todo_id !== null) continue;
+      this.upsert({ title: gatedTitle(s.text), signal_ids: [s.id] });
+      opened++;
+    }
+    return opened;
+  }
+  /** What the sorting pass reads: the open todos other than session asks, most urgent first, and what waits. */
+  sortSnapshot() {
+    const hidden = this.privateIds();
+    const rows = this.list().filter((t) => !hidden.has(t.id));
+    const ids = JSON.stringify(rows.map((t) => t.id));
+    const sigs = this.db.prepare(
+      `SELECT todo_id, source, key, ledger_id FROM signals
+          WHERE resolves = 0 AND todo_id IN (SELECT value FROM json_each(?))`
+    ).all(ids);
+    const todos = rows.map((t) => {
+      const own2 = sigs.filter((x) => x.todo_id === t.id);
+      const keyed = own2.filter((x) => x.key).length;
+      return {
+        id: t.id,
+        title: t.title,
+        priority: t.priority,
+        status: t.status,
+        findings: t.findings,
+        owner_set: t.owner_set,
+        delegate: t.delegate,
+        created_at: t.created_at,
+        updated_at: t.updated_at,
+        sources: [...new Set(own2.map((x) => x.source))],
+        gated: own2.some(isGatedSignal),
+        keys: keyed === 0 ? "keyless" : keyed === own2.length ? "keyed" : "mixed",
+        stamp: this.stamp(t.id)
+      };
+    });
+    return { todos, signals: this.untriaged().filter((s) => !isGatedSignal(s)) };
+  }
+  /** What the daily handover counts (sort-pass.ts makeHandover): session asks left out, as from the prompt. */
+  handoverFacts(dayAgo, weekAgo) {
+    const hidden = JSON.stringify([...this.privateIds()]);
+    const visible = "id NOT IN (SELECT value FROM json_each(?))";
+    const opened = this.db.prepare(`SELECT COUNT(*) AS n FROM todos WHERE created_at >= ? AND ${visible}`).get(dayAgo, hidden).n;
+    const closed = this.db.prepare(
+      `SELECT closed_by AS by, COUNT(*) AS n FROM todos
+          WHERE status = 'done' AND updated_at >= ? AND ${visible} GROUP BY closed_by`
+    ).all(dayAgo, hidden);
+    const urgent = this.db.prepare(
+      `SELECT id, priority, title FROM todos
+          WHERE status = 'open' AND priority IN ('now', 'today') AND ${visible}
+          ORDER BY priority = 'now' DESC, id`
+    ).all(hidden);
+    const recent = this.db.prepare(
+      // a merged todo lives on in the one it went into, which may be a session ask: its title is not listed
+      `SELECT id, title, closed_by AS by FROM todos
+          WHERE status = 'done' AND closed_by != 'merged' AND updated_at >= ? AND ${visible}
+          ORDER BY updated_at, id`
+    ).all(weekAgo, hidden);
+    return { opened, closed, urgent, recent };
+  }
+  /**
+   * Closes, as the owner, each open todo last changed before `cutoff`, except those the owner set, session asks and
+   * todos with an answer not delivered yet (VS Code's "Close old"). Returns the closed ids and how many it left.
+   */
+  closeOld(cutoff) {
+    const rows = this.db.prepare(
+      "SELECT id, owner_set FROM todos WHERE status = 'open' AND updated_at < ? ORDER BY id"
+    ).all(cutoff);
+    const hidden = this.privateIds();
+    const closed = [];
+    for (const r of rows) {
+      if (r.owner_set || hidden.has(r.id) || this.answerHeld(r.id)) continue;
+      this.close(r.id, "human");
+      closed.push(r.id);
+    }
+    return { closed, left: rows.length - closed.length };
+  }
+  /** A todo's state as one text, its signals counted: what the sorting pass compares before it applies. */
+  stamp(id) {
+    const row = this.db.prepare(
+      `SELECT t.status, t.owner_set, t.title, t.priority, t.findings, t.delegate, t.updated_at,
+                (SELECT COUNT(*) FROM signals s WHERE s.todo_id = t.id) AS n,
+                (SELECT COALESCE(MAX(s.id), 0) FROM signals s WHERE s.todo_id = t.id) AS newest
+           FROM todos t WHERE t.id = ?`
+    ).get(id);
+    return row ? JSON.stringify(row) : "";
+  }
+  /**
+   * Applies a checked answer of the sorting pass (sort-pass.ts validateAnswer), inside the caller's transaction.
+   * Each operation is checked again against the state the prompt showed: a signal must still wait, a todo must be
+   * unchanged (its stamp) and not hold a session ask. One that fails that check is skipped and named; any other
+   * failure throws, and the caller's transaction leaves nothing applied. The pass writes no action (choice 2).
+   */
+  sortApply(ops, seen) {
+    const applied = { new: 0, findings: 0, link: 0, merge: 0, retitle: 0, priority: 0 };
+    const skipped = [];
+    const hidden = this.privateIds();
+    const ours = /* @__PURE__ */ new Map();
+    const stale = (id) => {
+      const now = this.stamp(id);
+      const was = ours.get(id) ?? seen.todos.get(id)?.stamp;
+      if (hidden.has(id) || now !== was) return `T${id} changed since the prompt`;
+      return void 0;
+    };
+    const waiting = (id) => {
+      const s = this.signalRow(id);
+      return s.todo_id === null && s.resolves === 0 ? void 0 : `S${id} is no longer waiting`;
+    };
+    const done = (id) => ours.set(id, this.stamp(id));
+    for (const o of ops.new) {
+      const why = o.signal_ids.map(waiting).find(Boolean);
+      if (why) {
+        skipped.push(`new "${o.title}": ${why}`);
+        continue;
+      }
+      const t = this.upsert({
+        title: o.title,
+        priority: o.priority,
+        findings: o.findings,
+        signal_ids: o.signal_ids
+      });
+      done(t.id);
+      applied.new++;
+    }
+    const each = (list, verb, label, run, before) => {
+      for (const o of list) {
+        const why = before?.(o) ?? stale(o.todo_id);
+        if (why) {
+          skipped.push(`${label(o)}: ${why}`);
+          continue;
+        }
+        run(o);
+        done(o.todo_id);
+        applied[verb]++;
+      }
+    };
+    each(
+      ops.findings,
+      "findings",
+      (o) => `findings T${o.todo_id}`,
+      (o) => this.upsert({ id: o.todo_id, findings: o.findings })
+    );
+    each(
+      ops.link,
+      "link",
+      (o) => `link S${o.signal_id}`,
+      (o) => this.link(o.todo_id, [o.signal_id]),
+      (o) => waiting(o.signal_id)
+    );
+    each(
+      ops.retitle,
+      "retitle",
+      (o) => `retitle T${o.todo_id}`,
+      (o) => this.upsert({ id: o.todo_id, title: o.title })
+    );
+    each(
+      ops.priority,
+      "priority",
+      (o) => `priority T${o.todo_id}`,
+      (o) => this.upsert({ id: o.todo_id, priority: o.priority })
+    );
+    for (const m of ops.merge) {
+      const why = stale(m.from) ?? stale(m.into);
+      if (why) {
+        skipped.push(`merge T${m.from} into T${m.into}: ${why}`);
+        continue;
+      }
+      this.merge(m.from, m.into);
+      done(m.into);
+      applied.merge++;
+    }
+    return { applied, skipped };
+  }
+  /** Marks a todo as changed by the owner (choice 3 of the phase-2 plan). */
+  ownerSet(id) {
+    this.todoRow(id);
+    this.db.prepare("UPDATE todos SET owner_set = 1 WHERE id = ?").run(id);
+  }
   /**
    * Hides a todo until `until` (ms, truncated to an integer); list opens it again then. A time in the past is
    * allowed: the todo opens again at the next listing.
@@ -1270,7 +1483,8 @@ var Todos = class {
            SELECT id, source, text, room_id, message_id, ledger_id, payload, created_at, todo_id,
                   ROW_NUMBER() OVER (PARTITION BY todo_id ORDER BY created_at DESC, id DESC) AS rank,
                   COUNT(*) OVER (PARTITION BY todo_id) AS total,
-                  SUM(repeats) OVER (PARTITION BY todo_id) AS repeats_sum
+                  -- a signal saying a cause is over is listed (how it ended) but is no occurrence of it
+                  SUM(CASE WHEN resolves = 0 THEN repeats ELSE 0 END) OVER (PARTITION BY todo_id) AS repeats_sum
              FROM signals WHERE todo_id IN (SELECT value FROM json_each(?)))
           WHERE rank <= ? ORDER BY created_at, id`
     ).all(JSON.stringify(rows.map((r) => r.id)), TODO_SIGNALS_SHOWN);
@@ -1295,6 +1509,7 @@ var Todos = class {
       const signals = byTodo.get(row.id) ?? [];
       return {
         ...row,
+        owner_set: Boolean(row.owner_set),
         signals: signals.map((s) => ({
           id: s.id,
           source: s.source,
@@ -1400,7 +1615,7 @@ var AskMoved = class extends Error {
 var ASKS_LIMITS = {
   sessions: 100,
   requests: 10,
-  question: 500,
+  question: 4e3,
   detail: 500,
   options: 10,
   /** agent, tool, option labels, ids */
@@ -2488,9 +2703,6 @@ var Grants = class {
 
 // apps/muster-plugin/src/store.ts
 var TRIAGE_ROOM = "inbox";
-var TRIAGE_WOKE_AT = "triage_woke_at";
-var TRIAGE_WAKE_MESSAGE = "triage_wake_message";
-var TRIAGE_READ_AT = "triage_read_at";
 var SESSION_ASKS_MODES = ["members", "all", "off"];
 var CODEX_PERMISSION_OWNERS = ["notify", "blocked"];
 var SESSION_ASKS = "session_asks";
@@ -3073,50 +3285,6 @@ ${answer}` : ""}`;
       return this.post(roomId, "human", "human", content, false, to);
     });
   }
-  /**
-   * One Inbox round (inbox-tick.ts): when signals wait for triage, the triage agent is woken with `text`, an agent
-   * message from TICK_SENDER that mentions it. In a chat room an agent message reaches only the members it
-   * mentions, and every wake path (the Claude wake hook, the extension's waker, Grok's listen) wakes on one.
-   * Unless `force`, nobody is woken when the last wake is less than `minIntervalMs` before `at`, or while the
-   * triage agent has not read it. The lookup, the count, the checks and the post are one transaction, so two
-   * ticks at once wake triage once, and a room that closes meanwhile means there is no triage agent.
-   */
-  wakeTriage(input) {
-    return this.tx(() => {
-      const triage = this.triage();
-      if (!triage) return { woke: false, reason: "no triage agent" };
-      this.reconcile();
-      const count = this.todos.triageCount();
-      if (!count) return { woke: false, reason: "nothing new" };
-      const last = positive(this.todos.meta(TRIAGE_WOKE_AT));
-      if (!input.force && last !== void 0) {
-        if (input.at - last < input.minIntervalMs)
-          return { woke: false, reason: "too soon", count, last_wake: last };
-        const wakeId = positive(this.todos.meta(TRIAGE_WAKE_MESSAGE));
-        const readInbox = (positive(this.todos.meta(TRIAGE_READ_AT)) ?? 0) >= last;
-        const unread = !readInbox && wakeId !== void 0 && this.db.prepare(
-          `SELECT 1 FROM messages msg JOIN members m ON m.room_id = msg.room_id
-                WHERE msg.id = ? AND msg.room_id = ? AND m.agent_id = ? AND m.last_seen < msg.id`
-        ).get(wakeId, triage.room_id, triage.agent_id);
-        if (unread) return { woke: false, reason: "not yet read", count, last_wake: last };
-      }
-      const room = this.getRoom(triage.room_id);
-      if (room.status !== "open") return { woke: false, reason: "no triage agent" };
-      const message = this.post(
-        triage.room_id,
-        TICK_SENDER,
-        "agent",
-        input.text(triage.agent_id, count)
-      );
-      this.todos.setMeta(TRIAGE_WOKE_AT, String(input.at));
-      this.todos.setMeta(TRIAGE_WAKE_MESSAGE, String(message.id));
-      return { woke: true, count, ...triage, message_id: message.id };
-    });
-  }
-  /** The triage agent read the Inbox (inbox_pending): a wake before now counts as read (wakeTriage). */
-  triageRead() {
-    this.tx(() => this.todos.setMeta(TRIAGE_READ_AT, String(this.now())));
-  }
   close(roomId) {
     this.tx(() => {
       this.getRoom(roomId);
@@ -3254,6 +3422,46 @@ ${answer}` : ""}`;
   /** Moves the signals of `fromId` into `intoId` and closes `fromId` as merged. */
   todoMerge(fromId, intoId) {
     return this.tx(() => this.todos.merge(fromId, intoId));
+  }
+  /** A value of inbox_meta (sort-state.ts and the sorting pass keep their state there). */
+  metaGet(key) {
+    return this.tx(() => this.todos.meta(key));
+  }
+  metaSet(key, value) {
+    this.tx(() => this.todos.setMeta(key, value));
+  }
+  /** Opens a todo for each waiting gated signal (todos.ts isGatedSignal); returns how many. */
+  todoOpenGated() {
+    return this.tx(() => {
+      this.reconcile();
+      return this.todos.openGated();
+    });
+  }
+  /** Applies a checked sorting answer in one transaction (Todos.sortApply). */
+  sortApply(ops, seen) {
+    return this.tx(() => this.todos.sortApply(ops, seen));
+  }
+  /** Closes the open todos older than `days` days, as the owner (Todos.closeOld); the proofs run first. */
+  todoCloseOld(days) {
+    return this.tx(() => {
+      this.reconcile();
+      return this.todos.closeOld(this.now() - days * 24 * 36e5);
+    });
+  }
+  /** What the daily handover counts (Todos.handoverFacts). */
+  handoverFacts(dayAgo, weekAgo) {
+    return this.tx(() => this.todos.handoverFacts(dayAgo, weekAgo));
+  }
+  /** The open todos and waiting signals the sorting pass reads (sort-pass.ts). */
+  sortSnapshot() {
+    return this.tx(() => {
+      this.reconcile();
+      return this.todos.sortSnapshot();
+    });
+  }
+  /** Marks a todo as changed by the owner: the sorting pass leaves it as it is. */
+  todoOwnerSet(id) {
+    this.tx(() => this.todos.ownerSet(id));
   }
   /** Hides a todo until `until` (ms); a past time reopens it at the next listing. */
   todoSnooze(id, until) {
@@ -3417,6 +3625,10 @@ ${answer}` : ""}`;
   /** One todo with its newest signals, done or not. */
   todo(id) {
     return this.tx(() => this.todos.get(id));
+  }
+  /** The live blocked-call signals older than `before` (Todos.staleBlocked). */
+  staleBlocked(before) {
+    return this.tx(() => this.todos.staleBlocked(before));
   }
   /** Every blocked-call signal of a todo, oldest first. */
   todoBlockedSignals(id) {
@@ -3762,10 +3974,6 @@ ${answer}` : ""}`;
     }
   }
 };
-function positive(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : void 0;
-}
 function slug(name) {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24) || "room";
 }

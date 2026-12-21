@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.6.0
+
+- The Inbox sorts itself without an agent (D60, phase 2). When signals wait, `muster inbox tick` runs one headless
+  `claude -p` turn with no tools, no MCP and no transcript that proposes new todos, links, merges, titles and
+  priorities; Muster checks every operation and applies the answer in one transaction, or nothing. It never writes
+  a command, approves or closes anything, keeps the owner's own todos as the owner set them, and leaves the
+  title and signals of what the owner approves or answers alone. Settings: `muster inbox config sorting on|off`,
+  `sort-model`, `sort-budget` (0.50 per turn) and `sort-daily-cap` (3.00); `muster inbox status [--json]` shows
+  them with the spend, failures and last turn. After 3 failed turns it tries hourly and opens one todo. A handover
+  written each day after 04:00 from Muster's own counts is its memory. The triage agent gets no more wakes.
+- Asks get their todo at once: a blocked call, a ledger ask, an owner's note, and a new kind, a Claude session that
+  stopped with an API error (`StopFailure`), which resolves on its next prompt or tool call or when it ends.
+- Blocked calls close on proof. When the agent that was denied (the session or its subagent) runs a call from a
+  later message, or the session ends, the block is resolved; blocks the agent stopped at stay. Each tick settles
+  blocks older than 6 hours from the session's transcripts (a later call, a transcript that is gone, or a day
+  without writing), so a session that crashed or was killed leaves nothing behind. Allow, `muster inbox show` and
+  the Inbox panel list only the live blocks, and a todo's signal count leaves out the signals that ended a cause.
+- `muster inbox close-old [--days 7]` closes the open todos unchanged that long, except those the owner set,
+  private ones and those holding an undelivered answer.
+- VS Code: a click on an Inbox row opens the Inbox panel, with every item listed and the selected one in full: its
+  whole title, what sorting found, the suggested action, each signal, a session ask's question with its options,
+  and the answers given (also "Inbox: Open in a Panel" in the Inbox title bar). The panel has the tree's buttons
+  for the item, a text box for Reply (Cmd/Ctrl+Enter sends), each blocked call in full, "Open in the room" on a
+  signal from a room message, and Copy on an answer to paste by hand.
+- VS Code: "Sort now" replaces "Triage now" and runs under a progress notification; "Start Triage Agent" is gone,
+  and `muster.triageModel` now picks the sorting model. A collapsed "Older than 7 days" group has a Close Old
+  button. Check Setup's Inbox check reports sorting (off, failing, over the daily budget, or its last turn).
+- Session asks keep a question of up to 4,000 characters (was 500), so the Inbox shows it whole.
+
 ## 0.5.0
 
 - Rooms are for agents and the Inbox is the owner's gate (D60, phase 1). In a chat room a message wakes only the

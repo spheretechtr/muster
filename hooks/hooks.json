@@ -157,6 +157,11 @@
         "hooks": [
           {
             "type": "command",
+            "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/state-hook.sh\"",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "node --disable-warning=ExperimentalWarning \"${CLAUDE_PLUGIN_ROOT}/dist/ask-hook.js\"",
             "timeout": 5
           }
