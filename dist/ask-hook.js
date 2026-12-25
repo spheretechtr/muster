@@ -23,7 +23,7 @@ import { createHash as createHash2 } from "node:crypto";
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 var musterHome = () => process.env.MUSTER_HOME ?? join(homedir(), ".muster");
 function tighten(path, mode) {
@@ -57,9 +57,10 @@ function clientOf(input) {
     return "claude";
   return "unknown";
 }
-function isEntry(moduleUrl) {
+function isEntry(moduleUrl, name) {
   try {
-    return realpathSync(fileURLToPath(moduleUrl)) === realpathSync(process.argv[1] ?? "");
+    const script = realpathSync(process.argv[1] ?? "");
+    return basename(script, extname(script)) === name && realpathSync(fileURLToPath(moduleUrl)) === script;
   } catch {
     return false;
   }
@@ -520,7 +521,7 @@ function main(argv = process.argv.slice(2)) {
     log({ event: "ask-hook", hook: event || void 0, error: kindOf(err) });
   }
 }
-if (isEntry(import.meta.url)) main();
+if (isEntry(import.meta.url, "ask-hook")) main();
 export {
   ingestScript,
   main

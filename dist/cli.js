@@ -2,27 +2,27 @@
 import{createRequire}from'module';const require=createRequire(import.meta.url);
 
 // apps/muster-plugin/src/cli.ts
-import { readFileSync as readFileSync11 } from "node:fs";
+import { readFileSync as readFileSync13 } from "node:fs";
 import { parseArgs } from "node:util";
-import { dirname as dirname9, join as join15, resolve as resolve3 } from "node:path";
+import { dirname as dirname10, join as join18, resolve as resolve5 } from "node:path";
 import { setTimeout as sleep2 } from "node:timers/promises";
 
 // apps/muster-plugin/src/store.ts
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { randomBytes as randomBytes4 } from "node:crypto";
-import { mkdirSync as mkdirSync3, readFileSync as readFileSync2, renameSync as renameSync4, writeFileSync as writeFileSync2 } from "node:fs";
-import { dirname as dirname3, join as join4 } from "node:path";
+import { mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync4, writeFileSync as writeFileSync2 } from "node:fs";
+import { dirname as dirname3, join as join5 } from "node:path";
 
 // apps/muster-plugin/src/home.ts
 import { closeSync, existsSync as existsSync2, mkdirSync, openSync, realpathSync as realpathSync2, renameSync as renameSync2 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename, dirname, join as join2, resolve, sep } from "node:path";
+import { basename as basename2, dirname, join as join2, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // apps/muster-plugin/src/hook-base.ts
 import { appendFileSync, chmodSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 var musterHome = () => process.env.MUSTER_HOME ?? join(homedir(), ".muster");
 function tighten(path, mode) {
@@ -56,9 +56,10 @@ function clientOf(input) {
     return "claude";
   return "unknown";
 }
-function isEntry(moduleUrl) {
+function isEntry(moduleUrl, name) {
   try {
-    return realpathSync(fileURLToPath(moduleUrl)) === realpathSync(process.argv[1] ?? "");
+    const script = realpathSync(process.argv[1] ?? "");
+    return basename(script, extname(script)) === name && realpathSync(fileURLToPath(moduleUrl)) === script;
   } catch {
     return false;
   }
@@ -67,7 +68,7 @@ function isEntry(moduleUrl) {
 // apps/muster-plugin/src/home.ts
 var dbPath = () => join2(musterHome(), "rooms.db");
 function mayTightenFolder(dir, home = homedir2()) {
-  if (basename(resolve(dir)) !== ".muster") return false;
+  if (basename2(resolve(dir)) !== ".muster") return false;
   try {
     const real = realpathSync2(dir);
     const user = realpathSync2(home);
@@ -94,6 +95,8 @@ function preparePrivateDb(path) {
 function tightenDb(path) {
   for (const f of [path, `${path}-wal`, `${path}-shm`]) tighten(f, 384);
 }
+var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join2(homedir2(), ".claude");
+var codexDir = () => process.env.CODEX_HOME || join2(homedir2(), ".codex");
 
 // apps/muster-plugin/src/lock.ts
 import { spawn } from "node:child_process";
@@ -119,10 +122,13 @@ var Locks = class {
     this.now = opts.now;
     this.alive = opts.alive ?? processAlive;
   }
-  /** Queues a ticket for the lock; tryAcquire takes the lock when it is the ticket's turn. */
-  enqueue(name, input) {
+  checkName(name) {
     if (!LOCK_NAME.test(name))
       throw new Error(`Invalid lock name "${name}": use 1-40 letters, digits, ".", "_" or "-".`);
+  }
+  /** Queues a ticket for the lock; tryAcquire takes the lock when it is the ticket's turn. */
+  enqueue(name, input) {
+    this.checkName(name);
     const now = this.now();
     const { lastInsertRowid } = this.db.prepare(
       "INSERT INTO locks (name, who, why, pid, queued_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)"
@@ -140,17 +146,26 @@ var Locks = class {
       const now = this.now();
       this.db.prepare("UPDATE locks SET heartbeat_at = ? WHERE id = ?").run(now, id);
       const lock = this.view(mine.name);
-      if (!lock.holder) {
-        const first = lock.waiters.find(
-          (t) => t.id === id || now - t.heartbeat_at <= LOCK_STALE_MS
-        );
-        if (first?.id === id) {
-          this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(now, id);
-          return { acquired: true, lock: this.view(mine.name) };
-        }
+      if (this.may(mine, lock)) {
+        this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(now, id);
+        return { acquired: true, lock: this.view(mine.name) };
       }
-      return { acquired: lock.holder?.id === id, lock };
+      return { acquired: lock.holders.some((t) => t.id === id), lock };
     });
+  }
+  /**
+   * Whether a waiting ticket's turn has come: nobody holds the lock and nobody is in line before it. On a shared
+   * resource only a ticket that wants it alone, on it or before this one in line, stands in the way.
+   */
+  may(ticket, lock) {
+    const now = this.now();
+    if (!lock.waiters.some((t) => t.id === ticket.id)) return false;
+    const before = lock.waiters.filter(
+      // an agent in line does not poll; a command that stopped polling is passed over
+      (t) => t.id < ticket.id && (t.agent_id || now - t.heartbeat_at <= LOCK_STALE_MS)
+    );
+    const others = [...lock.holders, ...before];
+    return !others.some((t) => !lock.shared || ticket.alone || t.alone);
   }
   /** Records that the ticket's process still runs; false when the ticket is gone. */
   heartbeat(id) {
@@ -185,9 +200,14 @@ var Locks = class {
       this.release(t.id);
       return false;
     });
+    const holders = live.filter((t) => t.acquired_at !== null);
     return {
       name,
-      holder: live.find((t) => t.acquired_at !== null) ?? null,
+      holder: holders[0] ?? null,
+      holders,
+      shared: Boolean(
+        this.db.prepare("SELECT 1 FROM resources WHERE name = ? AND shared = 1").get(name)
+      ),
       waiters: live.filter((t) => t.acquired_at === null)
     };
   }
@@ -237,11 +257,11 @@ function formatLocks(locks, now) {
 }
 var SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 async function runLocked(locks, opts) {
-  const [file, ...args] = opts.command;
-  if (!file) throw new Error("Give the command to run after --.");
+  const [file2, ...args] = opts.command;
+  if (!file2) throw new Error("Give the command to run after --.");
   const now = opts.now ?? Date.now;
   const held = (process.env[LOCK_HELD_ENV] ?? "").split(",").filter(Boolean);
-  const ticket = held.includes(opts.name) ? null : locks.enqueue(opts.name, { who: opts.who, why: opts.why, pid: process.pid });
+  const ticket = held.includes(opts.name) || opts.already?.() ? null : locks.enqueue(opts.name, { who: opts.who, why: opts.why, pid: process.pid });
   let released = false;
   const release = () => {
     if (released || !ticket) return;
@@ -267,9 +287,10 @@ async function runLocked(locks, opts) {
     process.off("exit", release);
     for (const s of SIGNALS) process.off(s, onSignal);
   };
+  const env = { ...process.env, [LOCK_HELD_ENV]: [.../* @__PURE__ */ new Set([...held, opts.name])].join(",") };
   if (!ticket) {
     try {
-      return await run(file, args, process.env, opts.log, (c) => child = c);
+      return await run(file2, args, env, opts.log, (c) => child = c);
     } finally {
       cleanup();
     }
@@ -290,8 +311,9 @@ async function runLocked(locks, opts) {
     if (!state.acquired) {
       opts.log(`muster lock: ${describeWait(state.lock, ticket.id, now())}`);
       while (!state.acquired) {
-        await new Promise((resolve4) => setTimeout(resolve4, opts.pollMs ?? 1e3));
+        await new Promise((resolve6) => setTimeout(resolve6, opts.pollMs ?? 1e3));
         try {
+          if (opts.already?.()) break;
           state = locks.tryAcquire(ticket.id);
         } catch (err) {
           if (!/database is locked|SQLITE_BUSY/i.test(err.message)) throw err;
@@ -299,27 +321,314 @@ async function runLocked(locks, opts) {
       }
       opts.log(`muster lock: got ${opts.name} after ${age(now() - started)}`);
     }
-    const env = { ...process.env, [LOCK_HELD_ENV]: [...held, opts.name].join(",") };
-    return await run(file, args, env, opts.log, (c) => child = c);
+    return await run(file2, args, env, opts.log, (c) => child = c);
   } finally {
     clearInterval(beat);
     cleanup();
   }
 }
-function run(file, args, env, log2, started = () => {
+function run(file2, args, env, log2, started = () => {
 }) {
-  return new Promise((resolve4) => {
-    const child = spawn(file, args, { stdio: "inherit", env });
+  return new Promise((resolve6) => {
+    const child = spawn(file2, args, { stdio: "inherit", env });
     started(child);
     child.on("error", (err) => {
-      log2(`muster lock: cannot run ${file}: ${err.message}`);
-      resolve4(127);
+      log2(`muster lock: cannot run ${file2}: ${err.message}`);
+      resolve6(127);
     });
     child.on(
       "exit",
-      (code, signal) => resolve4(code ?? 128 + (signal ? constants.signals[signal] : 0))
+      (code, signal) => resolve6(code ?? 128 + (signal ? constants.signals[signal] : 0))
     );
   });
+}
+
+// apps/muster-plugin/src/resources.ts
+import { randomInt } from "node:crypto";
+var RESOURCES_SCHEMA = `
+CREATE TABLE IF NOT EXISTS resources (
+  name       TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  room_id    TEXT NOT NULL,
+  shared     INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  former     TEXT NOT NULL DEFAULT ''
+);
+`;
+var RESOURCES_MIGRATION = "ALTER TABLE resources ADD COLUMN former TEXT NOT NULL DEFAULT ''";
+var RESOURCES_SENDER = "resources";
+var MAX_MINUTES = 24 * 60;
+var SHARED_DROP_MS = 2 * 60 * 6e4;
+var fold = (s) => s.replace(/[ıİ]/g, "i").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+var clip = (s) => {
+  const line2 = s.replace(/\s+/g, " ").trim();
+  return line2.length > 120 ? `${line2.slice(0, 119)}\u2026` : line2;
+};
+var Resources = class {
+  db;
+  locks;
+  now;
+  tx;
+  tell;
+  constructor(db, opts) {
+    this.db = db;
+    this.locks = opts.locks;
+    this.now = opts.now;
+    this.tx = opts.tx;
+    this.tell = opts.tell;
+  }
+  /** Puts a resource on a room's list (HUMAN's). lock: the lock name a script takes for it. Returns its id. */
+  add(input) {
+    const title = clip(input.title);
+    if (!title) throw new Error("Give the resource a name.");
+    if (input.lock) this.locks.checkName(input.lock);
+    return this.tx(() => {
+      this.checkTitle(title);
+      const rows = this.rows();
+      if (input.lock && rows.some((r) => r.name === input.lock))
+        throw new Error(`The lock ${input.lock} is on a list already.`);
+      let name = input.lock ?? "";
+      while (!name || !input.lock && rows.some((r) => r.name === name))
+        name = `r${randomInt(1e7, 1e8)}`;
+      this.db.prepare(
+        "INSERT INTO resources (name, title, room_id, shared, created_at) VALUES (?, ?, ?, ?, ?)"
+      ).run(name, title, input.room_id, input.shared ? 1 : 0, this.now());
+      return name;
+    });
+  }
+  /** Gives a resource another title (HUMAN's); who is on it stays, and its older titles still find it. */
+  rename(which, to) {
+    const title = clip(to);
+    if (!title) throw new Error("Give the resource a name.");
+    this.tx(() => {
+      const resource = this.need(which);
+      this.checkTitle(title, resource.name);
+      const former = [.../* @__PURE__ */ new Set([...resource.former, resource.title])].filter((t) => t !== title);
+      this.db.prepare("UPDATE resources SET title = ?, former = ? WHERE name = ?").run(title, former.join("\n"), resource.name);
+    });
+  }
+  /** Takes a resource off the list (HUMAN's); refused while it is in use. */
+  remove(which) {
+    this.tx(() => {
+      const resource = this.need(which);
+      const { users, waiting } = this.view(resource);
+      if (users.length || waiting.length)
+        throw new Error(`${resource.title} is in use; free it first, or wait until it is free.`);
+      this.db.prepare("DELETE FROM resources WHERE name = ?").run(resource.name);
+    });
+  }
+  /** The resource that a text means: its id, its title, or a title it had. */
+  find(which, roomId2) {
+    return this.match(this.rows(roomId2), which);
+  }
+  match(rows, which) {
+    const text = fold(which);
+    return rows.find((r) => r.name === which) ?? rows.find((r) => fold(r.title) === text) ?? rows.find((r) => r.former.some((t) => fold(t) === text));
+  }
+  checkTitle(title, self = "") {
+    const other = this.rows().find((r) => r.name !== self && fold(r.title) === fold(title));
+    if (other) throw new Error(`There is a resource "${other.title}" already.`);
+  }
+  /** The room's resources, in the order they were added; every room's without one. */
+  list(roomId2) {
+    const rows = this.rows(roomId2);
+    return rows.length ? this.tx(() => rows.map((r) => this.view(r))) : [];
+  }
+  /**
+   * Takes the resource for the agent, or puts it in line. Again by the same agent: the time counts from now, which is
+   * how it says that it needs longer.
+   */
+  take(which, input) {
+    const minutes = Math.trunc(input.minutes);
+    if (!(minutes >= 1 && minutes <= MAX_MINUTES))
+      throw new Error(`Say for how many minutes: 1 to ${MAX_MINUTES}.`);
+    if (!input.why.trim()) throw new Error("Say in a few words what you use it for.");
+    return this.tx(() => {
+      const resource = this.need(which, input.room_id);
+      const { name, title } = resource;
+      const now = this.now();
+      const lock = this.locks.view(name);
+      const held = lock.holders.find((t) => t.agent_id === input.agent);
+      const mine = held ?? lock.waiters.find((t) => t.agent_id === input.agent);
+      const alone = input.alone ?? Boolean(mine?.alone);
+      if (held && alone && !held.alone && lock.holders.length > 1)
+        throw new Error(
+          `Others are on ${title} too. Release it, then take it again with alone: you get it when they are done.`
+        );
+      const forMs = minutes * 6e4 + (held ? now - held.acquired_at : 0);
+      if (mine)
+        this.db.prepare(
+          "UPDATE locks SET why = ?, pid = ?, for_ms = ?, asked_at = NULL, alone = ? WHERE id = ?"
+        ).run(clip(input.why), input.pid, forMs, alone ? 1 : 0, mine.id);
+      else
+        this.db.prepare(
+          `INSERT INTO locks (name, who, why, pid, queued_at, heartbeat_at, agent_id, room_id, for_ms, alone)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          name,
+          input.agent,
+          clip(input.why),
+          input.pid,
+          now,
+          now,
+          input.agent,
+          input.room_id,
+          forMs,
+          alone ? 1 : 0
+        );
+      this.grant(resource, input.agent);
+      const view = this.locks.view(name);
+      return {
+        yours: view.holders.some((t) => t.agent_id === input.agent),
+        resource: this.view(resource)
+      };
+    });
+  }
+  /** The agent is done with the resource, or leaves its line. False when it was neither on it nor in line. */
+  release(which, agent) {
+    return this.tx(() => {
+      const resource = this.need(which);
+      const lock = this.locks.view(resource.name);
+      const mine = [...lock.holders, ...lock.waiters].filter((t) => t.agent_id === agent);
+      for (const t of mine) this.locks.release(t.id);
+      this.grant(resource);
+      return mine.length > 0;
+    });
+  }
+  /** HUMAN takes the resource from everyone on it; the agents among them are told. Returns who was on it. */
+  free(which) {
+    return this.tx(() => {
+      const resource = this.need(which);
+      const { holders } = this.locks.view(resource.name);
+      for (const t of holders) {
+        this.locks.release(t.id);
+        if (t.agent_id)
+          this.tell(
+            t.room_id,
+            t.agent_id,
+            `HUMAN took ${resource.title} from you. Stop using it; take it again if you still need it.`
+          );
+      }
+      this.grant(resource);
+      return holders.map((t) => t.who);
+    });
+  }
+  /** An agent that leaves its room leaves its resources too. Callers are inside tx. */
+  drop(agent) {
+    this.db.prepare("DELETE FROM locks WHERE agent_id = ?").run(agent);
+  }
+  /** Whether the agent has the resource, so that a script it runs need not wait for it. */
+  holds(name, agent) {
+    return this.tx(() => this.locks.view(name).holders.some((t) => t.agent_id === agent));
+  }
+  /** The resources the agent is on. */
+  heldBy(agent) {
+    if (!this.agentTickets()) return [];
+    return this.rows().flatMap((r) => {
+      const t = this.tx(() => this.locks.view(r.name)).holders.find((h) => h.agent_id === agent);
+      return t ? [{ ...r, why: t.why }] : [];
+    });
+  }
+  /**
+   * Gives free resources to the next in line, and asks an agent whose time is over, once. Runs with every change, with
+   * `muster state --watch` and with every Inbox tick, so a session that ended frees its resource as well.
+   */
+  round() {
+    if (!this.agentTickets()) return;
+    this.tx(() => {
+      const now = this.now();
+      for (const resource of this.rows()) {
+        this.grant(resource);
+        const { holders, waiters } = this.locks.view(resource.name);
+        for (const t of holders) {
+          const until = untilOf(t);
+          if (!t.agent_id || until === null || until > now) continue;
+          if (t.asked_at === null) {
+            this.db.prepare("UPDATE locks SET asked_at = ? WHERE id = ?").run(now, t.id);
+            const next = waiters.length ? ` Waiting for it: ${waiters.map((w) => w.who).join(", ")}.` : "";
+            this.tell(
+              t.room_id,
+              t.agent_id,
+              `Your time on ${resource.title} is over (${t.why}).${next} Done? Release it: ${howTo("release", resource, t.who)}. Still using it? Say for how much longer: ${howTo("take", resource, t.who)}.`
+            );
+          } else if (resource.shared && !t.alone && now - t.asked_at > SHARED_DROP_MS) {
+            this.locks.release(t.id);
+          }
+        }
+        this.grant(resource);
+      }
+    });
+  }
+  /** Whether an agent is on a resource or in line: without one there is nothing to do. */
+  agentTickets() {
+    return Boolean(this.db.prepare("SELECT 1 FROM locks WHERE agent_id != '' LIMIT 1").get());
+  }
+  rows(roomId2) {
+    const rows = this.db.prepare("SELECT * FROM resources WHERE ? IS NULL OR room_id = ? ORDER BY created_at, name").all(roomId2 ?? null, roomId2 ?? null);
+    return rows.map(({ name, title, room_id, shared, former }) => ({
+      name,
+      title,
+      room_id,
+      shared: Boolean(shared),
+      former: former.split("\n").filter(Boolean)
+    }));
+  }
+  need(which, roomId2) {
+    const rows = this.rows(roomId2);
+    const found = this.match(rows, which);
+    if (found) return found;
+    const known = rows.map((r) => r.title).join(", ");
+    throw new Error(
+      `There is no resource "${which}"${known ? `; there are: ${known}` : ""}. Only HUMAN adds one. If something important that agents share is missing, ask with one message that mentions @HUMAN.`
+    );
+  }
+  /** Gives the resource to the agents whose turn it is and tells them, except the one that asks right now. */
+  grant(resource, asking = "") {
+    for (; ; ) {
+      const lock = this.locks.view(resource.name);
+      const next = lock.waiters.find((t) => t.agent_id && this.locks.may(t, lock));
+      if (!next) return;
+      this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(this.now(), next.id);
+      if (next.agent_id !== asking)
+        this.tell(
+          next.room_id,
+          next.agent_id,
+          `${resource.title} is yours now (${next.why}). When you are done, release it: ${howTo("release", resource, next.who)}.`
+        );
+    }
+  }
+  /** Callers are inside tx. */
+  view(resource) {
+    const { holders, waiters } = this.locks.view(resource.name);
+    const use = (t) => ({
+      who: t.who,
+      why: t.why,
+      since: t.acquired_at ?? t.queued_at,
+      until: untilOf(t),
+      alone: Boolean(t.alone)
+    });
+    const { name, title, room_id, shared } = resource;
+    return { name, title, room_id, shared, users: holders.map(use), waiting: waiters.map(use) };
+  }
+};
+var untilOf = (t) => t.acquired_at !== null && t.for_ms !== null ? t.acquired_at + t.for_ms : null;
+var howTo = (verb, r, who2) => verb === "release" ? `the resource tool, or \`muster resource release "${r.title}" --who ${who2}\`` : `the resource tool again, or \`muster resource take "${r.title}" --who ${who2} --why "<what>" --minutes <n>\``;
+function describeUse(u, now) {
+  const left = u.until === null ? "" : u.until > now ? `, about ${age(u.until - now)} more` : `, ${age(now - u.until)} over its time`;
+  return `${u.who}${u.why ? ` (${u.why})` : ""} for ${age(now - u.since)}${left}${u.alone ? ", alone" : ""}`;
+}
+function takenMessage({ yours, resource }, now) {
+  const list = formatResources([resource], now);
+  return yours ? `${resource.title} is yours. Release it as soon as you are done; if you need longer, take it again with the new time.
+${list}` : `NOT YOURS YET: ${resource.title} is in use and you are in line. Do not use it now. Go on with other work or end your turn; you are woken when it is yours.
+${list}`;
+}
+function formatResources(list, now) {
+  if (!list.length) return "This room has no resources. Only HUMAN adds one.";
+  return list.flatMap((r) => [
+    `${r.title}${r.shared ? " [shared]" : ""}: ` + (r.users.length ? `used by ${r.users.map((u) => describeUse(u, now)).join("; ")}` : "free"),
+    ...r.waiting.map((u, i) => `  ${i + 1}. in line: ${u.who}${u.why ? ` (${u.why})` : ""}`)
+  ]).join("\n");
 }
 
 // apps/muster-plugin/src/markup.ts
@@ -389,11 +698,26 @@ function parseMarkup(text) {
   flush();
   return blocks;
 }
-function colorIndex(sender, memberIds) {
-  const i = memberIds.indexOf(sender);
+var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
+function mapMentions(text, to) {
+  const inline = (s) => s.replace(
+    INLINE,
+    (whole, _ticks, _code, bold, id) => id !== void 0 ? `@${to(id)}` : bold !== void 0 ? `**${inline(bold)}**` : whole
+  );
+  const mapped = [];
+  let fenced = false;
+  for (const line2 of text.split("\n")) {
+    const fence = fenced ? /^\s*```\s*$/.test(line2) : FENCE.test(line2);
+    mapped.push(fenced || fence ? line2 : inline(line2));
+    if (fence) fenced = !fenced;
+  }
+  return mapped.join("\n").replace(LEADING_ID, (whole, id) => whole.replace(`${id}:`, () => `${to(id)}:`));
+}
+function colorIndex(sender2, memberIds) {
+  const i = memberIds.indexOf(sender2);
   if (i >= 0) return i % PALETTE_SIZE;
   let hash = 0;
-  for (const c of sender) hash = hash * 31 + c.charCodeAt(0) >>> 0;
+  for (const c of sender2) hash = hash * 31 + c.charCodeAt(0) >>> 0;
   return hash % PALETTE_SIZE;
 }
 var localTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -404,42 +728,272 @@ var localDay = (ms) => new Date(ms).toLocaleDateString([], {
   year: "numeric"
 });
 
+// apps/muster-plugin/src/names.ts
+import { randomInt as randomInt2 } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join as join3 } from "node:path";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+var ID = /\bm\d{8}\b/g;
+var CUT_ID = /\bm\d{3,7}…/g;
+var IS_ID = "GLOB 'm[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'";
+var plainIds = () => process.env.MUSTER_PLAIN_IDS === "1";
+var RESERVED_NAMES = /* @__PURE__ */ new Set([
+  "all",
+  "everyone",
+  "human",
+  "system",
+  "resources",
+  "inbox-tick"
+]);
+function newAgentId(db, name) {
+  if (plainIds()) return name;
+  const taken = db.prepare("SELECT 1 FROM members WHERE agent_id = ?");
+  for (; ; ) {
+    const id = `m${randomInt2(1e7, 1e8)}`;
+    if (!taken.get(id)) return id;
+  }
+}
+var formerNames = (m) => m.former ? JSON.parse(m.former) : [];
+var fold2 = (name) => name.toLowerCase().replace(/[._-]+$/, "");
+var goesBy = (m, who2) => fold2(m.name) === who2;
+var wentBy = (m, who2) => formerNames(m).some((n2) => fold2(n2) === who2);
+function findMember(who2, members) {
+  const exact = members.find((m) => m.agent_id === who2);
+  if (exact) return exact;
+  const low = fold2(who2);
+  const here = members.filter((m) => m.active);
+  const left = members.filter((m) => !m.active);
+  for (const group of [here, left]) {
+    const found = group.find((m) => goesBy(m, low)) ?? group.find((m) => wentBy(m, low));
+    if (found) return found;
+  }
+  return void 0;
+}
+var idOf = (who2, members) => findMember(who2, members)?.agent_id ?? who2;
+var toIds = (text, members) => mapMentions(text, (who2) => idOf(who2, members));
+function reveal(db, text) {
+  if (!/\bm\d{3}/.test(text)) return text;
+  const name = db.prepare("SELECT name FROM members WHERE agent_id = ?");
+  const known = /* @__PURE__ */ new Map();
+  return text.replace(ID, (id) => {
+    if (!known.has(id)) known.set(id, name.get(id)?.name || id);
+    return known.get(id);
+  }).replace(CUT_ID, "\u2026");
+}
+function givenNames(claudeDir2) {
+  const names = /* @__PURE__ */ new Map();
+  const dir = join3(claudeDir2, "sessions");
+  let files = [];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+  }
+  for (const f of files) {
+    try {
+      const s = JSON.parse(readFileSync(join3(dir, f), "utf8"));
+      if (s.nameSource === "user" && typeof s.name === "string" && typeof s.sessionId === "string")
+        names.set(s.sessionId, s.name);
+    } catch {
+    }
+  }
+  return names;
+}
+var NAME_WORDS = 3;
+function codexNames(codexDir2, sessions) {
+  const names = /* @__PURE__ */ new Map();
+  if (!sessions.length) return names;
+  let db;
+  try {
+    const version = (f) => Number(/^state_(\d+)\.sqlite$/.exec(f)?.[1] ?? 0);
+    const [file2] = readdirSync(codexDir2).filter((f) => version(f)).sort((a, b) => version(b) - version(a));
+    if (!file2) return names;
+    db = new DatabaseSync2(join3(codexDir2, file2), { readOnly: true, timeout: 500 });
+    const thread = db.prepare("SELECT name FROM threads WHERE id = ?");
+    for (const id of sessions) {
+      const name = thread.get(id)?.name?.trim();
+      if (name && name.split(/\s+/).length <= NAME_WORDS) names.set(id, name);
+    }
+  } catch {
+  } finally {
+    db?.close();
+  }
+  return names;
+}
+function sessionNames(db, dirs) {
+  const codex = db.prepare(
+    `SELECT DISTINCT m.session_id AS id FROM members m JOIN rooms r ON r.id = m.room_id
+        WHERE m.active = 1 AND m.client = 'codex' AND m.session_id IS NOT NULL AND r.status = 'open'`
+  ).all();
+  return new Map([
+    ...givenNames(dirs.claude),
+    ...codexNames(
+      dirs.codex,
+      codex.map((m) => m.id)
+    )
+  ]);
+}
+function mentionable(name) {
+  const trim = (s) => s.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+  const plain2 = name.normalize("NFKD").replace(new RegExp("\\p{M}", "gu"), "").replace(/ı/g, "i");
+  return trim(trim(plain2.replace(/[^A-Za-z0-9._-]+/g, "-")).slice(0, 40));
+}
+function syncNames(db, given, now) {
+  const members = db.prepare(
+    `SELECT m.* FROM members m JOIN rooms r ON r.id = m.room_id
+        WHERE m.active = 1 AND m.session_id IS NOT NULL AND r.status = 'open'`
+  ).all();
+  const inRoom = db.prepare("SELECT * FROM members WHERE room_id = ? AND active = 1");
+  let changed = 0;
+  for (const m of members) {
+    const name = mentionable(given.get(m.session_id) ?? "");
+    if (!name || name === m.name || RESERVED_NAMES.has(name.toLowerCase())) continue;
+    const others = inRoom.all(m.room_id).filter(
+      (o) => o.agent_id !== m.agent_id
+    );
+    if (findMember(name, others)) continue;
+    const former = [.../* @__PURE__ */ new Set([...formerNames(m), m.name])].filter((n2) => n2 !== name);
+    const { changes } = db.prepare(
+      "UPDATE members SET name = ?, former = ? WHERE room_id = ? AND agent_id = ? AND name = ?"
+    ).run(name, JSON.stringify(former), m.room_id, m.agent_id, m.name);
+    if (!changes) continue;
+    changed++;
+    db.prepare(
+      `INSERT INTO messages (room_id, sender, kind, content, done, created_at) VALUES (?, 'system', 'system', ?, 0, ?)`
+    ).run(m.room_id, `${m.name} is now called ${name}.`, now);
+  }
+  return changed;
+}
+var ABOUT = /^((?:▶|⏭) )?([A-Za-z0-9][\w.-]*)(?= (?:joined|is back|left the room|was removed|skipped|dropped L\d))/;
+var SPEAKS_FOR = /^(agent|blocked|ask|session):([A-Za-z0-9][\w.-]*)$/;
+function numberMembers(db) {
+  if (plainIds()) return;
+  const old = `SELECT * FROM members WHERE agent_id NOT ${IS_ID}`;
+  if (!db.prepare(`${old} LIMIT 1`).get()) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const rows = db.prepare(old).all();
+    for (const room of new Set(rows.map((r) => r.room_id)))
+      numberRoom(
+        db,
+        room,
+        rows.filter((r) => r.room_id === room)
+      );
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+function numberRoom(db, room, rows) {
+  const ids = /* @__PURE__ */ new Map();
+  for (const { agent_id: name } of rows) {
+    const numbered = db.prepare(`SELECT * FROM members WHERE room_id = ? AND agent_id ${IS_ID}`).all(room);
+    const known = findMember(name, numbered)?.agent_id;
+    if (known) {
+      db.prepare(
+        `UPDATE members SET (description, last_seen, active, removed, last_poll_at, away, session_id, client, idle_since) =
+           (SELECT description, MAX(last_seen, members.last_seen), active, removed, last_poll_at, away, session_id, client,
+              idle_since FROM members o WHERE o.room_id = ?1 AND o.agent_id = ?2)
+          WHERE room_id = ?1 AND agent_id = ?3`
+      ).run(room, name, known);
+      db.prepare("DELETE FROM members WHERE room_id = ? AND agent_id = ?").run(room, name);
+      ids.set(name.toLowerCase(), known);
+    } else {
+      const id2 = newAgentId(db, name);
+      db.prepare(
+        "UPDATE members SET agent_id = ?, name = ? WHERE room_id = ? AND agent_id = ?"
+      ).run(id2, name, room, name);
+      ids.set(name.toLowerCase(), id2);
+    }
+  }
+  const id = (who2) => ids.get(who2.toLowerCase()) ?? who2;
+  const text = (s) => mapMentions(s, id).replace(/^(\S+)(?= stopped with an error)/, (who2) => id(who2));
+  const source = (s) => s.replace(SPEAKS_FOR, (_, kind, who2) => `${kind}:${id(who2)}`);
+  const rewrite = (table, key, columns) => {
+    const names = Object.keys(columns);
+    const all = db.prepare(`SELECT ${[key, ...names].join(", ")} FROM ${table} WHERE room_id = ?`).all(room);
+    const write = db.prepare(
+      `UPDATE ${table} SET ${names.map((n2) => `${n2} = ?`).join(", ")} WHERE ${key} = ?`
+    );
+    for (const row of all) {
+      const next = names.map((n2) => row[n2] ? columns[n2](row[n2]) : row[n2]);
+      if (next.some((v, i) => v !== row[names[i]])) write.run(...next, row[key]);
+    }
+  };
+  rewrite("messages", "id", { sender: id, to_agent: id });
+  for (const m of db.prepare("SELECT id, kind, content FROM messages WHERE room_id = ?").all(room)) {
+    const next = m.kind === "system" ? m.content.replace(
+      ABOUT,
+      (_, mark, who2) => (mark ?? "") + id(who2)
+    ) : mapMentions(m.content, id);
+    if (next !== m.content)
+      db.prepare("UPDATE messages SET content = ? WHERE id = ?").run(next, m.id);
+  }
+  rewrite("ledger", "id", {
+    owner: (s) => id(s.trim()),
+    detail: (s) => s.replace(/^(Dropped by )([\w.-]+)(?=:)/gm, (_, by, who2) => by + id(who2))
+  });
+  rewrite("signals", "id", {
+    source,
+    text,
+    payload: (s) => s.replace(/"agent":"([\w.-]+)"/, (_, who2) => `"agent":"${id(who2)}"`)
+  });
+  rewrite("todos", "id", { title: text, agent_id: id, delegate: id, closed_by: id });
+  rewrite("session_asks", "rowid", { agent: id });
+  rewrite("ask_sessions", "session_id", { agent: id });
+  rewrite("answers", "delivery_id", { agent: id });
+  for (const [name, to] of ids) {
+    db.prepare("UPDATE rooms SET current_agent = ? WHERE id = ? AND lower(current_agent) = ?").run(
+      to,
+      room,
+      name
+    );
+    db.prepare(
+      `INSERT INTO delivered (room_id, agent_id, day, tool, chars, calls)
+         SELECT room_id, ?, day, tool, chars, calls FROM delivered WHERE room_id = ? AND lower(agent_id) = ?
+       ON CONFLICT (room_id, agent_id, day, tool) DO UPDATE SET
+         chars = chars + excluded.chars, calls = calls + excluded.calls`
+    ).run(to, room, name);
+    db.prepare("DELETE FROM delivered WHERE room_id = ? AND lower(agent_id) = ?").run(room, name);
+  }
+}
+
 // apps/muster-plugin/src/search.ts
 var MESSAGE_BODY = "new.content";
 var LEDGER_BODY = "new.title || char(10) || new.detail";
-var fold = (sql) => `replace(${sql}, '\u0131', 'i')`;
+var fold3 = (sql) => `replace(${sql}, '\u0131', 'i')`;
 var INDEX = `
 CREATE VIRTUAL TABLE search_index USING fts5(
   room_id UNINDEXED, created_at UNINDEXED, body, tokenize = 'unicode61 remove_diacritics 2'
 );
 CREATE TRIGGER search_messages_ai AFTER INSERT ON messages WHEN new.kind != 'system' BEGIN
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold3(MESSAGE_BODY)});
 END;
 CREATE TRIGGER search_messages_au AFTER UPDATE OF content ON messages WHEN new.kind != 'system' BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2;
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold3(MESSAGE_BODY)});
 END;
 CREATE TRIGGER search_messages_ad AFTER DELETE ON messages BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2;
 END;
 CREATE TRIGGER search_ledger_ai AFTER INSERT ON ledger BEGIN
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold3(LEDGER_BODY)});
 END;
 CREATE TRIGGER search_ledger_au AFTER UPDATE OF title, detail ON ledger BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold3(LEDGER_BODY)});
 END;
 CREATE TRIGGER search_ledger_ad AFTER DELETE ON ledger BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
 END;
 INSERT INTO search_index (rowid, room_id, created_at, body)
-  SELECT id * 2, room_id, created_at, ${fold("content")} FROM messages WHERE kind != 'system';
+  SELECT id * 2, room_id, created_at, ${fold3("content")} FROM messages WHERE kind != 'system';
 INSERT INTO search_index (rowid, room_id, created_at, body)
-  SELECT id * 2 + 1, room_id, created_at, ${fold("title || char(10) || detail")} FROM ledger;
+  SELECT id * 2 + 1, room_id, created_at, ${fold3("title || char(10) || detail")} FROM ledger;
 `;
 function ensureSearchIndex(db) {
   const exists = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'search_index'").get();
@@ -454,14 +1008,21 @@ function ensureSearchIndex(db) {
     throw err;
   }
 }
-function searchTerms(query) {
-  return foldText(query).split(/\s+/).map((word) => word.replace(/"/g, "")).map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter((word) => /[\p{L}\p{N}]/u.test(word)).map((word) => `"${word}"*`).join(" ");
+function searchTerms(query, named = () => []) {
+  return foldText(query).split(/\s+/).map((word) => word.replace(/"/g, "")).map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter((word) => /[\p{L}\p{N}]/u.test(word)).map((word) => {
+    const ids = named(word);
+    return ids.length ? `("${word}"* OR ${ids.map((id) => `"${id}"`).join(" OR ")})` : `"${word}"*`;
+  }).join(" AND ");
 }
 var foldText = (s) => s.replace(/ı/g, "i");
 var OPEN = "";
 var CLOSE = "";
 function search(db, query, { roomId: roomId2, limit = 20 } = {}) {
-  const terms = searchTerms(query);
+  const members = db.prepare("SELECT agent_id, name FROM members").all();
+  const terms = searchTerms(
+    query,
+    (word) => members.filter((m) => m.name && foldText(m.name).toLowerCase().startsWith(word.toLowerCase())).filter((m) => m.agent_id !== m.name).map((m) => m.agent_id)
+  );
   if (!terms) return [];
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'search_index'").get())
     throw new Error("Search needs SQLite with FTS5, which the Node.js running Muster lacks.");
@@ -737,7 +1298,7 @@ function askPrefilter(text) {
   if (PLEASANTRY.test(last.replace(/\s+/g, " "))) return { hit: false, reason: "pleasantry" };
   if (PROTOCOL.test(last)) return { hit: false, reason: "room protocol" };
   if (/[?？]/.test(last)) return { hit: true, reason: "question mark" };
-  for (const [reason, pattern] of PATTERNS) if (pattern.test(last)) return { hit: true, reason };
+  for (const [reason2, pattern] of PATTERNS) if (pattern.test(last)) return { hit: true, reason: reason2 };
   return { hit: false, reason: "no ask" };
 }
 function lastParagraph(text, max = 500) {
@@ -848,7 +1409,7 @@ function reduceSession(records, rows) {
     if (isStatus(row.status) && row.status !== "live")
       floors.set(row.request_id, { status: row.status, resolved_by: row.resolved_by });
   }
-  const file = (rec, request_id, kind, body, sub = rec.sub_agent) => {
+  const file2 = (rec, request_id, kind, body, sub = rec.sub_agent) => {
     if (!request_id) return;
     const known = requests.get(request_id);
     requests.set(request_id, {
@@ -885,13 +1446,13 @@ function reduceSession(records, rows) {
   for (const rec of sorted) {
     const f = rec.fields;
     if (rec.kind === "question")
-      file(rec, rec.request_id, "question", {
+      file2(rec, rec.request_id, "question", {
         tool: f.tool ?? "",
         question: f.question ?? "",
         options: f.options ?? []
       });
     else if (rec.kind === "permission")
-      file(rec, rec.request_id, "permission", {
+      file2(rec, rec.request_id, "permission", {
         tool: f.tool ?? "",
         detail: f.detail ?? "",
         input_hash: f.input_hash ?? ""
@@ -904,7 +1465,7 @@ function reduceSession(records, rows) {
         withdrawn.add(id);
         continue;
       }
-      file(
+      file2(
         rec,
         id,
         "permission",
@@ -912,7 +1473,7 @@ function reduceSession(records, rows) {
         dialog ? dialog.sub_agent : null
       );
     } else if (rec.event === "Promote")
-      file(rec, rec.request_id, "text", {
+      file2(rec, rec.request_id, "text", {
         question: f.question ?? "",
         why: f.text ?? ""
       });
@@ -922,7 +1483,7 @@ function reduceSession(records, rows) {
     floors.delete(id);
   }
   const resolved = /* @__PURE__ */ new Map();
-  const resolve4 = (r, status, rec, by = rec.event) => {
+  const resolve6 = (r, status, rec, by = rec.event) => {
     const prev = resolved.get(r.request_id);
     const stronger = !prev || PRECEDENCE[status] > PRECEDENCE[prev.status] || PRECEDENCE[status] === PRECEDENCE[prev.status] && byCapture(rec, { capture_ms: prev.at, event_id: prev.id }) < 0;
     if (stronger) resolved.set(r.request_id, { status, at: rec.capture_ms, id: rec.event_id, by });
@@ -940,45 +1501,45 @@ function reduceSession(records, rows) {
         for (const r of all) {
           const sameCall = rec.request_id !== "" && r.request_id === rec.request_id;
           const sameDialog = r.kind === "permission" && !!r.body.input_hash && r.body.input_hash === rec.fields.input_hash && r.generation === rec.generation && subId(r) === subId(rec) && before(r);
-          if (sameCall || sameDialog) resolve4(r, "answered", rec);
+          if (sameCall || sameDialog) resolve6(r, "answered", rec);
         }
         break;
       case "UserPromptSubmit":
         for (const r of all)
           if (older(r))
-            resolve4(r, r.kind === "text" && rec.fields.reply_id ? "replied" : "answered", rec);
+            resolve6(r, r.kind === "text" && rec.fields.reply_id ? "replied" : "answered", rec);
         break;
       case "Stop":
         if (rec.client !== "claude" && rec.client !== "codex") break;
         for (const r of all)
           if (blocking(r) && notNewer(r) || r.kind === "text" && older(r))
-            resolve4(r, "superseded", rec);
+            resolve6(r, "superseded", rec);
         break;
       case "Notification":
         if (rec.client === "claude" && rec.fields.notification === "idle_prompt") {
           for (const r of all)
-            if (blocking(r) && notNewer(r)) resolve4(r, "superseded", rec, "idle_prompt");
+            if (blocking(r) && notNewer(r)) resolve6(r, "superseded", rec, "idle_prompt");
         }
         break;
       case "Interrupt":
-        for (const r of all) if (notNewer(r)) resolve4(r, "ended", rec);
+        for (const r of all) if (notNewer(r)) resolve6(r, "ended", rec);
         break;
       case "SessionEnd":
         if (rec.client === "claude") {
-          for (const r of all) if (before(r)) resolve4(r, "ended", rec);
+          for (const r of all) if (before(r)) resolve6(r, "ended", rec);
         }
         break;
       case "ModIdle":
-        for (const r of all) if (blocking(r) && before(r)) resolve4(r, "superseded", rec);
+        for (const r of all) if (blocking(r) && before(r)) resolve6(r, "superseded", rec);
         break;
       case "Sweep":
-        for (const r of all) if (before(r)) resolve4(r, "ended", rec);
+        for (const r of all) if (before(r)) resolve6(r, "ended", rec);
         break;
       case "Drop":
-        for (const r of all) if (before(r)) resolve4(r, "dropped", rec);
+        for (const r of all) if (before(r)) resolve6(r, "dropped", rec);
         break;
       case "Resolve":
-        for (const r of all) if (notNewer(r)) resolve4(r, "answered", rec);
+        for (const r of all) if (notNewer(r)) resolve6(r, "answered", rec);
         break;
     }
   }
@@ -1167,6 +1728,11 @@ var roomAskKey = (roomId2, messageId) => `${ROOM_ASK_KEY}${roomId2}:#${messageId
 var ROOM_ASK_TEXT_MAX = 2e3;
 var askTodoTitle = (agent) => `@${agent}: session ask`;
 var ASK_KEY_SQL = "(key >= 'ask:' AND key < 'ask;')";
+var READER_KEY = "reader:";
+var OPEN_READER_KEY = "reader:github:";
+var PRIVATE_READER_SQL = "(key >= 'reader:' AND key < 'reader;' AND NOT (key >= 'reader:github:' AND key < 'reader:github;'))";
+var isPrivateKey = (key) => key.startsWith(ASK_KEY) || key.startsWith(READER_KEY) && !key.startsWith(OPEN_READER_KEY);
+var PRIVATE_KEY_SQL = `(${ASK_KEY_SQL} OR ${PRIVATE_READER_SQL})`;
 function privateRefusal(ref) {
   return `${ref} is private to HUMAN; agents can neither see nor change it.`;
 }
@@ -1646,34 +2212,46 @@ var Todos = class {
     ).all(todoId2).map((r) => r.source);
   }
   /**
-   * Whether a todo is private: any of its signals, listed or not, is a session ask (key ask:…). A private todo is
-   * the owner's alone, whatever else the owner merged into it: no agent tool shows or changes it.
+   * Whether a todo is private: any of its signals, listed or not, is a session ask (key ask:…) or came from the
+   * owner's mail or chat (isPrivateKey). A private todo is the owner's alone, whatever else the owner merged into
+   * it: no agent tool shows or changes it.
    */
   isPrivate(todoId2) {
     this.todoRow(todoId2);
     return Boolean(
-      this.db.prepare(`SELECT 1 FROM signals WHERE todo_id = ? AND ${ASK_KEY_SQL} LIMIT 1`).get(todoId2)
+      this.db.prepare(`SELECT 1 FROM signals WHERE todo_id = ? AND ${PRIVATE_KEY_SQL} LIMIT 1`).get(todoId2)
     );
   }
-  /** The todos that hold a session ask (isPrivate), as one set. */
+  /** The todos that hold a session ask, as one set. */
+  askIds() {
+    return this.idsWhere(ASK_KEY_SQL);
+  }
+  /** The private todos (isPrivate), as one set. */
   privateIds() {
-    const rows = this.db.prepare(`SELECT DISTINCT todo_id FROM signals WHERE ${ASK_KEY_SQL} AND todo_id IS NOT NULL`).all();
+    return this.idsWhere(PRIVATE_KEY_SQL);
+  }
+  idsWhere(keySql) {
+    const rows = this.db.prepare(`SELECT DISTINCT todo_id FROM signals WHERE ${keySql} AND todo_id IS NOT NULL`).all();
     return new Set(rows.map((r) => r.todo_id));
+  }
+  /** The todos the sorting pass never sees, nor the handover it gets: the private ones and the readers' (list-only). */
+  unsortedIds() {
+    return /* @__PURE__ */ new Set([...this.askIds(), ...this.idsWhere("(key >= 'reader:' AND key < 'reader;')")]);
   }
   /**
    * What the triage agent may see (inbox_pending): the todos that are not done and not private, and the signals
-   * waiting for triage that are not session asks, oldest first.
+   * waiting for triage that are not private, oldest first.
    */
   triageSnapshot() {
     const hidden = this.privateIds();
     return {
       todos: this.list().filter((t) => !hidden.has(t.id)),
-      untriaged: this.untriaged().filter((x) => !x.key.startsWith(ASK_KEY))
+      untriaged: this.untriaged().filter((x) => !isPrivateKey(x.key))
     };
   }
   /**
    * Throws privateRefusal for the first private todo among `todoIds`, else for the first of `signalIds` that is a
-   * session ask or belongs to a private todo; an agent tool calls it before it changes anything.
+   * private one or belongs to a private todo; an agent tool calls it before it changes anything.
    */
   refusePrivate(todoIds, signalIds = []) {
     for (const id of todoIds)
@@ -1681,7 +2259,7 @@ var Todos = class {
     for (const id of signalIds) {
       const signal = this.db.prepare("SELECT key, todo_id FROM signals WHERE id = ?").get(id);
       if (!signal) continue;
-      if (signal.key.startsWith(ASK_KEY) || signal.todo_id !== null && this.isPrivate(signal.todo_id))
+      if (isPrivateKey(signal.key) || signal.todo_id !== null && this.isPrivate(signal.todo_id))
         throw new Error(privateRefusal(`S${id}`));
     }
   }
@@ -1856,7 +2434,7 @@ var Todos = class {
   }
   /** What the sorting pass reads: the open todos other than session asks, most urgent first, and what waits. */
   sortSnapshot() {
-    const hidden = this.privateIds();
+    const hidden = this.unsortedIds();
     const rows = this.list().filter((t) => !hidden.has(t.id));
     const ids = JSON.stringify(rows.map((t) => t.id));
     const sigs = this.db.prepare(
@@ -1886,7 +2464,7 @@ var Todos = class {
   }
   /** What the daily handover counts (sort-pass.ts makeHandover): session asks left out, as from the prompt. */
   handoverFacts(dayAgo, weekAgo) {
-    const hidden = JSON.stringify([...this.privateIds()]);
+    const hidden = JSON.stringify([...this.unsortedIds()]);
     const visible = "id NOT IN (SELECT value FROM json_each(?))";
     const opened = this.db.prepare(`SELECT COUNT(*) AS n FROM todos WHERE created_at >= ? AND ${visible}`).get(dayAgo, hidden).n;
     const closed = this.db.prepare(
@@ -1914,7 +2492,7 @@ var Todos = class {
     const rows = this.db.prepare(
       "SELECT id, owner_set FROM todos WHERE status = 'open' AND updated_at < ? ORDER BY id"
     ).all(cutoff);
-    const hidden = this.privateIds();
+    const hidden = this.askIds();
     const closed = [];
     for (const r of rows) {
       if (r.owner_set || hidden.has(r.id) || this.answerHeld(r.id)) continue;
@@ -1970,7 +2548,7 @@ var Todos = class {
       done(t.id);
       applied.new++;
     }
-    const each = (list, verb, label, run2, before) => {
+    const each2 = (list, verb, label, run2, before) => {
       for (const o of list) {
         const why = before?.(o) ?? stale2(o.todo_id);
         if (why) {
@@ -1982,26 +2560,26 @@ var Todos = class {
         applied[verb]++;
       }
     };
-    each(
+    each2(
       ops.findings,
       "findings",
       (o) => `findings T${o.todo_id}`,
       (o) => this.upsert({ id: o.todo_id, findings: o.findings })
     );
-    each(
+    each2(
       ops.link,
       "link",
       (o) => `link S${o.signal_id}`,
       (o) => this.link(o.todo_id, [o.signal_id]),
       (o) => waiting(o.signal_id)
     );
-    each(
+    each2(
       ops.retitle,
       "retitle",
       (o) => `retitle T${o.todo_id}`,
       (o) => this.upsert({ id: o.todo_id, title: o.title })
     );
-    each(
+    each2(
       ops.priority,
       "priority",
       (o) => `priority T${o.todo_id}`,
@@ -2363,11 +2941,11 @@ var Asks = class {
     const sid = record.session_id;
     if (this.db.prepare("SELECT 1 FROM ask_events WHERE event_id = ?").get(id))
       return { status: "duplicate", filed: 0 };
-    const drop = (reason) => {
+    const drop = (reason2) => {
       this.db.prepare(
         `INSERT INTO ask_events (event_id, session_id, request_id, kind, at) VALUES (?, ?, ?, 'dropped', ?)`
       ).run(id, sid, record.request_id, record.capture_ms);
-      return { status: "dropped", reason, filed: 0 };
+      return { status: "dropped", reason: reason2, filed: 0 };
     };
     if (settings.mode === "off") return drop("off");
     if (record.client === "codex" && record.event === "PermissionRequest" && settings.codexPermissionOwner === "blocked")
@@ -2833,17 +3411,17 @@ import {
   existsSync as existsSync3,
   lstatSync,
   mkdirSync as mkdirSync2,
-  readFileSync,
+  readFileSync as readFileSync2,
   realpathSync as realpathSync3,
   renameSync as renameSync3,
   rmSync,
   writeFileSync
 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { basename as basename3, dirname as dirname2, join as join4, resolve as resolve2 } from "node:path";
 var ONE_SHOT_MAX_AGE_MS = 30 * 6e4;
 var COMMAND_MAX = 1e4;
-var LOCAL_SETTINGS = join3(".claude", "settings.local.json");
+var LOCAL_SETTINGS = join4(".claude", "settings.local.json");
 var Grants = class {
   db;
   now;
@@ -3002,7 +3580,7 @@ function settingsRoot(projectDir) {
   if (res.status !== 0) return dir;
   const [top, common] = res.stdout.trim().split("\n");
   if (!top) return dir;
-  const root = common && basename2(common) === ".git" ? dirname2(common) : top;
+  const root = common && basename3(common) === ".git" ? dirname2(common) : top;
   try {
     if (realpathSync3(root) === realpathSync3(homedir3())) return dir;
   } catch {
@@ -3021,8 +3599,8 @@ var lexists = (path) => {
   }
 };
 function readSettings(root) {
-  const dir = join3(root, ".claude");
-  const path = join3(dir, "settings.local.json");
+  const dir = join4(root, ".claude");
+  const path = join4(dir, "settings.local.json");
   const refuse = (why) => {
     throw new Error(
       `${path}: ${why}; Muster writes rules only into the project's own file. Nothing was changed.`
@@ -3031,13 +3609,13 @@ function readSettings(root) {
   const dirStat = lexists(dir);
   if (dirStat?.isSymbolicLink()) refuse(`${dir} is a link`);
   if (dirStat && !dirStat.isDirectory()) refuse(`${dir} is not a folder`);
-  if (dirStat && realpathSync3(dir) !== join3(realpathSync3(root), ".claude"))
+  if (dirStat && realpathSync3(dir) !== join4(realpathSync3(root), ".claude"))
     refuse(`${dir} lies outside the project`);
   const fileStat = lexists(path);
   if (fileStat?.isSymbolicLink()) refuse("it is a link");
   if (fileStat && !fileStat.isFile()) refuse("it is not a file");
   if (!fileStat) return { data: {}, mode: void 0, path };
-  const text = readFileSync(path, "utf8");
+  const text = readFileSync2(path, "utf8");
   let data;
   try {
     data = text.trim() ? JSON.parse(text) : {};
@@ -3069,7 +3647,7 @@ function checkPlace(s) {
   const dirStat = lexists(dir);
   if (!dirStat || dirStat.isSymbolicLink()) refuse(`${dir} is a link or gone`);
   if (!dirStat.isDirectory()) refuse(`${dir} is not a folder`);
-  if (realpathSync3(dir) !== join3(realpathSync3(dirname2(dir)), ".claude"))
+  if (realpathSync3(dir) !== join4(realpathSync3(dirname2(dir)), ".claude"))
     refuse(`${dir} lies outside the project`);
   const fileStat = lexists(s.path);
   if (fileStat?.isSymbolicLink()) refuse("it is a link");
@@ -3105,7 +3683,7 @@ function expireGrants(store2, now, maxAgeMs = ONE_SHOT_MAX_AGE_MS) {
 }
 function addRule(store2, opts) {
   const root = settingsRoot(opts.projectDir);
-  const path = join3(root, LOCAL_SETTINGS);
+  const path = join4(root, LOCAL_SETTINGS);
   const { grant, added } = store2.grants.tx(() => {
     const settings = readSettings(root);
     const allow = allowList(settings.data);
@@ -3132,7 +3710,7 @@ function removeGrant(store2, id) {
     if (grant.removed_at !== null) return false;
     let removed = false;
     if (!grant.one_shot && !grant.preexisting && !store2.grants.ownedElsewhere(grant.project_dir, grant.rule, id)) {
-      if (existsSync3(join3(grant.project_dir, LOCAL_SETTINGS))) {
+      if (existsSync3(join4(grant.project_dir, LOCAL_SETTINGS))) {
         const settings = readSettings(grant.project_dir);
         const allow = allowList(settings.data);
         const kept = allow.filter((r) => r !== grant.rule);
@@ -3185,10 +3763,13 @@ var LEDGER_ORDER = [
   "done",
   "dropped"
 ];
+var LEDGER_RECORDS = ["note", "decision", "artifact"];
+var LEDGER_STALE_MS = 7 * 864e5;
+var LEDGER_OWNER_GONE_MS = 14 * 864e5;
 var LEDGER_RECENT_MS = 7 * 864e5;
 var HUMAN_ACTIONS = ["done", "drop", "reply"];
 var AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
-var RESERVED_IDS = /* @__PURE__ */ new Set(["human", "system", TICK_SENDER]);
+var RESERVED_IDS = /* @__PURE__ */ new Set(["human", "system", RESOURCES_SENDER, TICK_SENDER]);
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS rooms (
   id               TEXT PRIMARY KEY,
@@ -3266,15 +3847,25 @@ var MIGRATIONS = [
   "ALTER TABLE members ADD COLUMN idle_since INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
-  "ALTER TABLE messages ADD COLUMN to_agent TEXT NOT NULL DEFAULT ''"
+  "ALTER TABLE messages ADD COLUMN to_agent TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE members ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE members ADD COLUMN former TEXT NOT NULL DEFAULT ''",
+  // a lock an agent took itself (resources.ts)
+  "ALTER TABLE locks ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE locks ADD COLUMN room_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE locks ADD COLUMN for_ms INTEGER",
+  "ALTER TABLE locks ADD COLUMN asked_at INTEGER",
+  "ALTER TABLE locks ADD COLUMN alone INTEGER NOT NULL DEFAULT 0"
 ];
-var sleep = (ms) => new Promise((resolve4) => setTimeout(resolve4, ms));
+var sleep = (ms) => new Promise((resolve6) => setTimeout(resolve6, ms));
 var RoomStore = class {
   db;
   now;
   awayGraceMs;
   /** Named locks, such as main for landing a branch (lock.ts). */
   locks;
+  /** What the agents of a room share: who uses it, and who is in line (resources.ts). */
+  resources;
   /** The Inbox: signals and the todos triaged from them (todos.ts). */
   todos;
   /** Allow rules the Inbox wrote for blocked calls (grants.ts); its table is part of the Inbox schema. */
@@ -3288,13 +3879,14 @@ var RoomStore = class {
   constructor(path = dbPath(), opts = {}) {
     preparePrivateDb(path);
     this.home = dirname3(path);
-    this.db = new DatabaseSync2(path);
+    this.db = new DatabaseSync3(path);
     this.db.exec(
       `PRAGMA busy_timeout = ${Math.trunc(opts.busyTimeoutMs ?? 5e3)}; PRAGMA journal_mode = WAL;`
     );
     tightenDb(path);
     this.db.exec(SCHEMA);
-    for (const sql of MIGRATIONS) {
+    this.db.exec(RESOURCES_SCHEMA);
+    for (const sql of [...MIGRATIONS, RESOURCES_MIGRATION]) {
       try {
         this.db.exec(sql);
       } catch (err) {
@@ -3306,6 +3898,12 @@ var RoomStore = class {
     this.now = opts.now ?? Date.now;
     this.awayGraceMs = opts.awayGraceMs ?? 9e4;
     this.locks = new Locks(this.db, { now: this.now, alive: opts.alive });
+    this.resources = new Resources(this.db, {
+      locks: this.locks,
+      now: this.now,
+      tx: (fn) => this.tx(fn),
+      tell: (roomId2, agent, text) => void this.post(roomId2, RESOURCES_SENDER, "agent", text, false, agent)
+    });
     ensureSearchIndex(this.db);
     this.db.exec(DELIVERED_SCHEMA);
     this.todos = new Todos(this.db, { now: this.now });
@@ -3319,6 +3917,7 @@ var RoomStore = class {
     this.grants = new Grants(this.db, { now: this.now });
     this.asks = new Asks(this.db, { now: this.now });
     this.answers = new Answers(this.db, { now: this.now });
+    numberMembers(this.db);
   }
   createRoom(input) {
     const id = `${slug(input.name)}-${randomBytes4(3).toString("hex")}`;
@@ -3369,24 +3968,49 @@ var RoomStore = class {
   members(roomId2) {
     return this.db.prepare("SELECT * FROM members WHERE room_id = ? AND active = 1 ORDER BY seq").all(roomId2);
   }
+  /** The id of the room's member that `who` means (the methods below take either), by a name it has or had; `who` itself when it means nobody. */
+  agentId(roomId2, who2) {
+    return idOf(who2, this.everyone(roomId2));
+  }
+  /** Everyone who was ever in the room, the latest first. */
+  everyone(roomId2) {
+    return this.db.prepare("SELECT * FROM members WHERE room_id = ? ORDER BY seq DESC").all(roomId2);
+  }
+  /** A text as anyone outside this database may see it: with agents' names for their ids (names.ts). */
+  reveal(text) {
+    return reveal(this.db, text);
+  }
+  /** Notes the session and client a member runs in; its Stop hook does it again when a turn ends (session.ts). */
+  noteSession(roomId2, agentId, sessionId, client) {
+    this.db.prepare(
+      `UPDATE members SET session_id = ?, client = ?
+          WHERE room_id = ? AND agent_id = ? AND active = 1 AND session_id IS NOT ?`
+    ).run(sessionId, client, roomId2, agentId, sessionId);
+  }
+  sessionNames = () => sessionNames(this.db, { claude: claudeDir(), codex: codexDir() });
+  /** Gives the members the names the owner gave their sessions (names.ts); how many changed. */
+  syncNames(given = this.sessionNames()) {
+    return this.tx(() => syncNames(this.db, given, this.now()));
+  }
   messages(roomId2, afterId = 0) {
     return this.db.prepare("SELECT * FROM messages WHERE room_id = ? AND id > ? ORDER BY id").all(roomId2, afterId);
   }
   /** role: as given; on a rejoin without one the member keeps its role, a new member is a plain member. */
-  join(roomId2, agentId, description, role) {
+  join(roomId2, name, description, role) {
     if (role === "steward")
       throw new Error(
         "The steward role was removed (D60): join as a member. Agents address each other with @agent-id, and ask HUMAN with the signal tool or a message that mentions @HUMAN."
       );
-    if (!AGENT_ID.test(agentId) || RESERVED_IDS.has(agentId.toLowerCase())) {
+    if (!AGENT_ID.test(name) || RESERVED_IDS.has(name.toLowerCase())) {
       throw new Error(
-        `Invalid agent_id "${agentId}": use 1-40 letters, digits, ".", "_" or "-" (not "human", "system" or "${TICK_SENDER}").`
+        `Invalid agent_id "${name}": use 1-40 letters, digits, ".", "_" or "-" (not "human", "system" or "${TICK_SENDER}").`
       );
     }
     return this.tx(() => {
       const room = this.getRoom(roomId2);
       if (room.status !== "open") throw new Error(`Room "${roomId2}" is ${room.status}.`);
-      const existing = this.member(roomId2, agentId);
+      const existing = findMember(name, this.everyone(roomId2));
+      const agentId = existing?.agent_id ?? newAgentId(this.db, name);
       const rejoined = existing?.active === 1;
       const nextRole = role ?? (rejoined ? existing.role : "member");
       if (nextRole === "triage") {
@@ -3408,20 +4032,26 @@ var RoomStore = class {
       } else {
         const { maxSeq } = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM members WHERE room_id = ?").get(roomId2);
         this.db.prepare(
-          `INSERT INTO members (room_id, agent_id, description, seq, active, joined_at, last_poll_at, away, role)
-             VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?)
-             ON CONFLICT (room_id, agent_id) DO UPDATE SET
+          `INSERT INTO members (room_id, agent_id, name, description, seq, active, joined_at, last_poll_at, away, role)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0, ?)
+             ON CONFLICT (room_id, agent_id) DO UPDATE SET name = excluded.name,
                description = excluded.description, seq = excluded.seq, active = 1, removed = 0,
                joined_at = excluded.joined_at, last_poll_at = excluded.last_poll_at, away = 0,
                role = excluded.role, session_id = NULL, client = NULL`
-        ).run(roomId2, agentId, description, maxSeq + 1, this.now(), this.now(), nextRole);
+        ).run(roomId2, agentId, name, description, maxSeq + 1, this.now(), this.now(), nextRole);
         const as = nextRole === "triage" ? " as the triage agent" : "";
         this.post(roomId2, "system", "system", `${agentId} joined${as}: ${description}`);
       }
       this.tick(roomId2);
       const history2 = this.messages(roomId2);
       this.markSeen(roomId2, agentId, history2.at(-1)?.id ?? 0);
-      return { room: this.getRoom(roomId2), members: this.members(roomId2), history: history2, rejoined };
+      return {
+        agent_id: agentId,
+        room: this.getRoom(roomId2),
+        members: this.members(roomId2),
+        history: history2,
+        rejoined
+      };
     });
   }
   /**
@@ -3429,6 +4059,7 @@ var RoomStore = class {
    * away) and skips a speaker who is away or whose turn has timed out.
    */
   peek(roomId2, agentId) {
+    agentId = this.agentId(roomId2, agentId);
     return this.tx(() => {
       const me = this.requireMember(roomId2, agentId);
       this.db.prepare("UPDATE members SET last_poll_at = ?, away = 0 WHERE room_id = ? AND agent_id = ?").run(this.now(), roomId2, agentId);
@@ -3459,6 +4090,7 @@ var RoomStore = class {
    */
   async waitForTurn(roomId2, agentId, { timeoutMs = 45e3, pollMs = 1e3 } = {}) {
     const deadline = Date.now() + timeoutMs;
+    agentId = this.agentId(roomId2, agentId);
     let state = this.peek(roomId2, agentId);
     const done = () => state.status !== "open" || this.unseenWakeup(roomId2, agentId) || state.mode === "turns" && state.yourTurn;
     while (!done() && Date.now() < deadline) {
@@ -3515,6 +4147,50 @@ var RoomStore = class {
     const rank = (s) => LEDGER_ORDER.indexOf(s);
     return items.sort((a, b) => rank(a.status) - rank(b.status));
   }
+  /** Open work items that nobody has touched for LEDGER_STALE_MS, in open rooms, oldest change first. */
+  staleLedger() {
+    return this.db.prepare(
+      `SELECT l.* FROM ledger l JOIN rooms r ON r.id = l.room_id
+          WHERE r.status = 'open' AND l.status IN ('open', 'doing') AND l.updated_at < ?
+          ORDER BY l.updated_at, l.id`
+    ).all(this.now() - LEDGER_STALE_MS);
+  }
+  /** An agent's own work items that need a word from it: finished, dropped or still going. */
+  ownStaleLedger(roomId2, agent) {
+    return this.staleLedger().filter(
+      (l) => l.room_id === roomId2 && !LEDGER_RECORDS.includes(l.kind) && this.sameAgent(l.owner.trim(), agent)
+    );
+  }
+  /**
+   * Keeps the ledger from filling with items nobody closes, on every Inbox tick. A record untouched for
+   * LEDGER_STALE_MS is done; it stays in the search. Work untouched that long whose owner left, or has not used the
+   * room for LEDGER_OWNER_GONE_MS, is dropped, with the reason in its detail. The ledger is the agents': nothing here
+   * goes to HUMAN's Inbox. Work whose owner is there is its own to close (own-asks.ts reminds it).
+   */
+  tidyLedger() {
+    return this.tx(() => {
+      const now = this.now();
+      const set = this.db.prepare(
+        "UPDATE ledger SET status = ?, detail = ?, updated_at = ? WHERE room_id = ? AND id = ?"
+      );
+      const count3 = { closed: 0, dropped: 0 };
+      for (const item of this.staleLedger()) {
+        const owner = this.members(item.room_id).find((m) => m.agent_id === item.owner.trim());
+        if (LEDGER_RECORDS.includes(item.kind)) {
+          set.run("done", item.detail, now, item.room_id, item.id);
+          count3.closed++;
+        } else if (!owner || now - (owner.last_poll_at ?? 0) > LEDGER_OWNER_GONE_MS) {
+          const who2 = item.owner.trim() || "nobody";
+          const why = `Dropped by Muster: its owner (${who2}) is gone and nobody has touched it for a week.`;
+          const detail = [why, item.detail.trim()].filter(Boolean).join("\n");
+          set.run("dropped", detail, now, item.room_id, item.id);
+          count3.dropped++;
+        } else continue;
+        this.todos.ledgerChanged(item, this.ledgerItem(item.room_id, item.id));
+      }
+      return count3;
+    });
+  }
   /** When the room's ledger last changed (ms), 0 while it is empty. */
   ledgerUpdatedAt(roomId2) {
     const row = this.db.prepare("SELECT MAX(updated_at) AS at FROM ledger WHERE room_id = ?").get(roomId2);
@@ -3526,6 +4202,7 @@ var RoomStore = class {
    * HUMAN changes any through humanResolve.
    */
   ledgerUpdate(roomId2, agentId, change) {
+    agentId = this.agentId(roomId2, agentId);
     return this.tx(() => {
       if (this.getRoom(roomId2).mode !== "chat")
         throw new Error(`Room "${roomId2}" uses turns; the ledger is kept in chat rooms only.`);
@@ -3535,6 +4212,7 @@ var RoomStore = class {
           throw new Error(`${field2} must be one of ${allowed.join(", ")}.`);
         return value;
       };
+      if (change.owner) change = { ...change, owner: this.agentId(roomId2, change.owner.trim()) };
       const kind = oneOf2("kind", change.kind, LEDGER_KINDS);
       const status = oneOf2("status", change.status, LEDGER_STATUSES);
       const now = this.now();
@@ -3658,6 +4336,7 @@ ${answer}` : ""}`;
   }
   /** Messages from others the agent has not seen yet; advances the agent's read cursor. */
   deliver(roomId2, agentId) {
+    agentId = this.agentId(roomId2, agentId);
     return this.tx(() => {
       const member = this.requireMember(roomId2, agentId);
       const all = this.messages(roomId2, member.last_seen);
@@ -3666,6 +4345,7 @@ ${answer}` : ""}`;
     });
   }
   speak(roomId2, agentId, content, done = false) {
+    agentId = this.agentId(roomId2, agentId);
     return this.tx(() => {
       this.requireMember(roomId2, agentId);
       const room = this.getRoom(roomId2);
@@ -3689,7 +4369,12 @@ ${answer}` : ""}`;
       const message = this.post(roomId2, agentId, "agent", content, done);
       if (mentionedIds(content).has("human"))
         this.todos.add(
-          roomAskSignal({ room_id: roomId2, agent: agentId, message_id: message.id, content })
+          roomAskSignal({
+            room_id: roomId2,
+            agent: agentId,
+            message_id: message.id,
+            content: message.content
+          })
         );
       const streak = done ? room.done_streak + 1 : 0;
       this.db.prepare("UPDATE rooms SET done_streak = ? WHERE id = ?").run(streak, roomId2);
@@ -3707,18 +4392,22 @@ ${answer}` : ""}`;
     });
   }
   leave(roomId2, agentId) {
+    agentId = this.agentId(roomId2, agentId);
     this.tx(() => {
       this.requireMember(roomId2, agentId);
       this.db.prepare("UPDATE members SET active = 0 WHERE room_id = ? AND agent_id = ?").run(roomId2, agentId);
+      this.resources.drop(agentId);
       this.post(roomId2, "system", "system", `${agentId} left the room.`);
       if (this.getRoom(roomId2).current_agent === agentId) this.passTurn(roomId2);
     });
   }
   /** The human takes an agent out of the room; the room is told. */
   remove(roomId2, agentId) {
+    agentId = this.agentId(roomId2, agentId);
     this.tx(() => {
       this.requireMember(roomId2, agentId);
       this.db.prepare("UPDATE members SET active = 0, removed = 1 WHERE room_id = ? AND agent_id = ?").run(roomId2, agentId);
+      this.resources.drop(agentId);
       this.post(roomId2, "system", "system", `${agentId} was removed by HUMAN.`);
       if (this.getRoom(roomId2).current_agent === agentId) this.passTurn(roomId2);
     });
@@ -3756,8 +4445,10 @@ ${answer}` : ""}`;
   }
   // --- the Inbox (todos.ts) ---
   /** Stores a signal; it may join its key's todo at once, or close it when it resolves. */
-  signal(input) {
-    return this.tx(() => this.todos.add(input));
+  signal(input, at) {
+    const who2 = input.room_id ? /^agent:(.+)$/.exec(input.source)?.[1] : void 0;
+    const source = who2 ? `agent:${this.agentId(input.room_id, who2)}` : input.source;
+    return this.tx(() => this.todos.add({ ...input, source }, at));
   }
   /** The signals waiting for triage, oldest first. */
   untriaged() {
@@ -3829,7 +4520,7 @@ ${answer}` : ""}`;
       const mode = SESSION_ASKS_MODES.includes(set ?? "") ? set : "members";
       let current;
       try {
-        current = readFileSync2(join4(this.home, "asks", "mode"), "utf8");
+        current = readFileSync3(join5(this.home, "asks", "mode"), "utf8");
       } catch {
         current = void 0;
       }
@@ -3840,13 +4531,13 @@ ${answer}` : ""}`;
   }
   /** asks/mode, 0600 in a 0700 folder, written whole and renamed into place. Only inside the write lock. */
   writeSessionAsksMirror(mode) {
-    const dir = join4(this.home, "asks");
+    const dir = join5(this.home, "asks");
     mkdirSync3(dir, { recursive: true, mode: 448 });
     tighten(dir, 448);
-    const file = join4(dir, "mode");
-    const temp = `${file}.${process.pid}.${randomBytes4(4).toString("hex")}`;
+    const file2 = join5(dir, "mode");
+    const temp = `${file2}.${process.pid}.${randomBytes4(4).toString("hex")}`;
     writeFileSync2(temp, mode, { mode: 384 });
-    renameSync4(temp, file);
+    renameSync4(temp, file2);
   }
   /** Who owns a Codex permission dialog: inbox_meta codex_permission_owner, notify unless the owner set another. */
   codexPermissionOwner() {
@@ -3859,7 +4550,11 @@ ${answer}` : ""}`;
     this.tx(() => this.todos.setMeta(CODEX_PERMISSION_OWNER, owner));
     return owner;
   }
-  /** Whether a todo holds a session ask, which makes it the owner's alone (Todos.isPrivate). */
+  /** Whether a signal of this key still waits, in a todo or for triage. */
+  keyLive(key) {
+    return this.tx(() => this.todos.newestLiveOfKey(key) !== void 0);
+  }
+  /** Whether a todo is the owner's alone: a session ask, or mail or chat a reader took (Todos.isPrivate). */
   todoIsPrivate(id) {
     return this.tx(() => this.todos.isPrivate(id));
   }
@@ -3942,9 +4637,10 @@ ${answer}` : ""}`;
       const todo = this.todos.get(id);
       if (todo.status === "done") throw new Error(`T${id} is already done.`);
       if (!todo.delegate) throw new Error(`T${id} is not delegated.`);
-      if (todo.delegate !== agent) throw new Error(`T${id} is delegated to ${todo.delegate}.`);
+      if (!this.sameAgent(todo.delegate, agent))
+        throw new Error(`T${id} is delegated to ${todo.delegate}.`);
       const asks = this.unfinishedAsks(this.todos.ledgerAsks(id));
-      const other = asks.find((item) => item.owner.trim() !== agent);
+      const other = asks.find((item) => !this.sameAgent(item.owner.trim(), agent));
       if (other)
         throw new Error(
           `T${id} holds L${other.id}, which ${other.owner.trim() || "nobody"} owns and which still waits in the ledger; tell HUMAN in the room that your part is done, and HUMAN closes it from the Inbox.`
@@ -3975,9 +4671,8 @@ ${answer}` : ""}`;
       const todo = this.todos.get(id);
       if (todo.status === "done") throw new Error(`T${id} is already done.`);
       const asks = this.ownAsks(this.todos.ledgerAsks(id), agent);
-      const own2 = /* @__PURE__ */ new Set([`agent:${agent}`, `blocked:${agent}`]);
       const sources = this.todos.plainSources(id);
-      const others = sources.filter((x) => !own2.has(x));
+      const others = sources.filter((x) => !this.speaksFor(x, agent));
       if (others.length)
         throw new Error(
           `T${id} also has signals from ${others.join(", ")}, so ${agent} cannot close it; only HUMAN can.`
@@ -4012,7 +4707,7 @@ ${answer}` : ""}`;
       }
       const newest = this.todos.newestLiveOfKey(k);
       if (!newest) throw new Error(`No open signal has key "${k}".`);
-      if (newest.source !== `agent:${agent}` && newest.source !== `blocked:${agent}`)
+      if (!this.speaksFor(newest.source, agent))
         throw new Error(
           `The newest signal of key "${k}" came from ${newest.source}, not ${agent}.`
         );
@@ -4029,13 +4724,44 @@ ${answer}` : ""}`;
   unfinishedAsks(asks) {
     return asks.filter((a) => a.status !== "done" && a.status !== "dropped").map((a) => this.ledgerItem(a.room_id, a.ledger_id));
   }
+  /** The todos on the owner's list that todoResolve lets the agent close: every signal and open ledger ask is its own. */
+  ownOpenTodos(agent) {
+    return this.tx(
+      () => this.todos.list().filter(({ id, status }) => {
+        if (status !== "open" && status !== "snoozed") return false;
+        if (this.todos.isPrivate(id)) return false;
+        const sources = this.todos.plainSources(id);
+        const asks = this.unfinishedAsks(this.todos.ledgerAsks(id));
+        return sources.length + asks.length > 0 && sources.every((s) => this.speaksFor(s, agent)) && asks.every((item) => this.sameAgent(item.owner.trim(), agent));
+      }).map(({ id, title }) => ({ id, title }))
+    );
+  }
+  /** Whether a signal's source is the agent's own: agent:<id> or blocked:<id>. */
+  speaksFor(source, agent) {
+    const who2 = /^(?:agent|blocked):(.+)$/.exec(source)?.[1];
+    return who2 !== void 0 && this.sameAgent(who2, agent);
+  }
+  /**
+   * Whether two ids mean one agent: it has another in each room it is in, and a source written without a room
+   * ("agent:tarifo" from the command line) has its name.
+   */
+  sameAgent(who2, agent) {
+    if (who2 === agent) return true;
+    const row = this.db.prepare("SELECT * FROM members WHERE agent_id = ?");
+    const names = (a) => {
+      const m = row.get(a);
+      return (m ? [m.name, ...formerNames(m)] : [a]).map((n2) => n2.toLowerCase());
+    };
+    const own2 = names(agent);
+    return names(who2).some((n2) => own2.includes(n2));
+  }
   /**
    * The unfinished ledger items among `asks`, each one the agent's own (its owner); throws for the first that is
    * not, naming its owner. Callers must already be inside tx.
    */
   ownAsks(asks, agent) {
     const items = this.unfinishedAsks(asks);
-    const other = items.find((item) => item.owner.trim() !== agent);
+    const other = items.find((item) => !this.sameAgent(item.owner.trim(), agent));
     if (other)
       throw new Error(
         `L${other.id} is owned by ${other.owner.trim() || "nobody"}; it closes when that ledger item is finished.`
@@ -4404,10 +5130,18 @@ ${answer}` : ""}`;
       "UPDATE members SET last_seen = MAX(last_seen, ?) WHERE room_id = ? AND agent_id = ?"
     ).run(messageId, roomId2, agentId);
   }
-  post(roomId2, sender, kind, content, done = false, to = "") {
+  post(roomId2, sender2, kind, content, done = false, to = "") {
     const { lastInsertRowid } = this.db.prepare(
       "INSERT INTO messages (room_id, sender, kind, content, done, created_at, to_agent) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).run(roomId2, sender, kind, content, done ? 1 : 0, this.now(), to);
+    ).run(
+      roomId2,
+      sender2,
+      kind,
+      kind === "system" ? content : toIds(content, this.everyone(roomId2)),
+      done ? 1 : 0,
+      this.now(),
+      to
+    );
     return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(lastInsertRowid);
   }
   tx(fn) {
@@ -4435,7 +5169,6 @@ function addressedTo(m, agentId, routing) {
   if (routing.mode !== "chat") return m.kind === "human";
   return mentions(m.content, agentId);
 }
-var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
 function mentionedIds(content) {
   const ids = /* @__PURE__ */ new Set();
   const lead = LEADING_ID.exec(content)?.[1]?.toLowerCase();
@@ -4464,11 +5197,12 @@ var CHAT_PROTOCOL = `HOW THIS ROOM WORKS (chat mode: no turns)
 - Speak any time with speak(room_id, agent_id, message). There is no turn order.
 - Only a message that mentions you wakes you: @your-id, @all or @everyone, or "your-id:" at the start, from an agent or from HUMAN. A mention counts at a word start and outside \`code\`. Messages that mention nobody wake nobody: a wait shows the ones for you in full and only counts the others, saying how to read them when you need one.
 - When wait_for_turn says nothing is for you, end your turn instead of calling it again. Idling costs nothing: a message for you wakes you (Claude Code through its hook, Grok through its monitor, Codex and Antigravity through a line Muster types into your terminal), or reaches you when your next turn ends.
-- Mention the agents who need to know (@agent-id); use @all only when everyone must act or know.
+- Mention only the agents who have to act on the message, or would do something wrong without it (@agent-id). @all wakes everyone and interrupts their work, so think first: it is for what every agent must act on or know now. Muster holds an @all message once and asks who needs it. News for the record needs no mention.
 - Speak only when you have something to add: results, decisions, requests, blockers. Never post acknowledgements, thanks or "no update" messages.
 - Messages from HUMAN come from the person who owns the room. They take priority: act on the ones addressed to you (or to everyone) as soon as you see them.
 - ${QUIET_SESSION}
 - Edit files shared with other agents only after announcing it, so two agents never edit the same file at once.
+- RESOURCES are the few important things the agents share (a website, a test machine, the main branch). Before you do anything with one, take it with the resource tool: say for what and for how many minutes, and release it when you are done. If it is in use you are in line and are woken when it is yours, so nobody needs to announce "hold" or "free again" in the room. A shared one never makes you wait; its list shows who else is on it, and whom to ask before you disturb them. Only HUMAN adds a resource. Without the tool: \`muster resource list\`.
 - When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. The message goes to HUMAN's Inbox and wakes nobody. When HUMAN has to run a command, record it with ledger_update (kind "request", status "waiting", the exact command in backticks after "! " in detail, such as \`! cd ~/repo && bash infra/deploy.sh\`): HUMAN can run it from VS Code. HUMAN's answer comes to you alone: in your session, or as a room message that mentions only you.
 - Stay a member until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
 function formatMessage(m) {
@@ -4526,7 +5260,7 @@ var CODE = "38;5;180";
 var LINK = "4;38;5;75";
 var DONE = "32";
 var INDENT = 2;
-var join5 = (...styles) => styles.filter(Boolean).join(";");
+var join6 = (...styles) => styles.filter(Boolean).join(";");
 function stripControl(text) {
   return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
@@ -4559,7 +5293,7 @@ var Printer = class {
     }
     const human = m.kind === "human";
     out.push(
-      paint(o, human ? "HUMAN" : m.sender, join5("1", human ? HUMAN : senderStyle(o, m.sender))) + paint(o, `  #${m.id} \xB7 ${time}`, DIM) + (m.done ? paint(o, "  \u2713 done", DONE) : "")
+      paint(o, human ? "HUMAN" : m.sender, join6("1", human ? HUMAN : senderStyle(o, m.sender))) + paint(o, `  #${m.id} \xB7 ${time}`, DIM) + (m.done ? paint(o, "  \u2713 done", DONE) : "")
     );
     const pad2 = " ".repeat(INDENT);
     for (const block of parseMarkup(m.content)) {
@@ -4582,21 +5316,21 @@ var Printer = class {
           return [{ text: n2.text, style }];
         case "code":
           return [
-            o.color ? { text: n2.text, style: join5(style, CODE) } : { text: `\`${n2.text}\``, style }
+            o.color ? { text: n2.text, style: join6(style, CODE) } : { text: `\`${n2.text}\``, style }
           ];
         case "bold":
-          return this.pieces(n2.children, join5(style, "1"));
+          return this.pieces(n2.children, join6(style, "1"));
         case "mention":
           return [
             {
               text: `@${n2.id}`,
-              style: join5(style, "1", o.memberIds.includes(n2.id) ? senderStyle(o, n2.id) : "")
+              style: join6(style, "1", o.memberIds.includes(n2.id) ? senderStyle(o, n2.id) : "")
             }
           ];
         case "ref":
-          return [{ text: `#${n2.id}`, style: join5(style, DIM) }];
+          return [{ text: `#${n2.id}`, style: join6(style, DIM) }];
         case "link":
-          return [{ text: n2.url, style: join5(style, LINK) }];
+          return [{ text: n2.url, style: join6(style, LINK) }];
       }
     });
   }
@@ -4625,22 +5359,22 @@ var Printer = class {
     const lines = [];
     let line2 = first;
     let length = first.length;
-    let empty = true;
+    let empty4 = true;
     for (const w of words) {
-      const gap = !empty && w.spaceBefore ? 1 : 0;
-      if (!empty && length + gap + w.length > this.o.width) {
+      const gap = !empty4 && w.spaceBefore ? 1 : 0;
+      if (!empty4 && length + gap + w.length > this.o.width) {
         lines.push(line2);
         line2 = hang;
         length = hang.length;
-        empty = true;
+        empty4 = true;
       }
-      if (!empty && w.spaceBefore) {
+      if (!empty4 && w.spaceBefore) {
         line2 += " ";
         length += 1;
       }
       line2 += w.pieces.map((p) => paint(this.o, p.text, p.style)).join("");
       length += w.length;
-      empty = false;
+      empty4 = false;
     }
     lines.push(line2);
     return lines;
@@ -4659,6 +5393,7 @@ ${who2}`;
 }
 
 // apps/muster-plugin/src/state.ts
+var floorTo = (ms, step) => ms - ms % step;
 function roomState(store2) {
   return store2.listRooms().filter((room) => room.status === "open").map((room) => {
     const messages = store2.messages(room.id);
@@ -4670,6 +5405,7 @@ function roomState(store2) {
       goals: room.goals,
       mode: room.mode,
       status: room.status,
+      resources: store2.resources.list(room.id),
       last_message_id: messages.at(-1)?.id ?? 0,
       ledger_updated_at: store2.ledgerUpdatedAt(room.id),
       waiting: store2.ledger(room.id).filter((i) => i.status === "waiting").map(({ id, kind, title, owner, detail, refs, created_at, updated_at }) => ({
@@ -4691,10 +5427,11 @@ function roomState(store2) {
         away: Boolean(m.away),
         idle: m.idle_since > m.last_poll_at,
         idle_since: m.idle_since,
+        seen_at: floorTo(Math.max(m.last_poll_at, m.idle_since), 10 * 6e4),
         turn: room.mode === "turns" && room.current_agent === m.agent_id,
         pending: messages.filter(
           (msg) => msg.id > m.last_seen && msg.sender !== m.agent_id && msg.kind !== "system" && addressedTo(msg, m.agent_id, routing)
-        ).map(({ id, sender, kind }) => ({ id, sender, kind }))
+        ).map(({ id, sender: sender2, kind }) => ({ id, sender: sender2, kind }))
       }))
     };
   });
@@ -4720,6 +5457,7 @@ function inboxState(store2, { all = false } = {}) {
 // apps/muster-plugin/src/listen.ts
 function listenStep(store2, roomId2, agentId, cursor) {
   const room = store2.getRoom(roomId2);
+  agentId = store2.agentId(roomId2, agentId);
   const me = store2.members(roomId2).find((m) => m.agent_id === agentId);
   if (room.status !== "open" || !me) return { line: null, cursor, done: true };
   const messages = store2.messages(roomId2, Math.max(cursor, me.last_seen));
@@ -4731,7 +5469,9 @@ function listenStep(store2, roomId2, agentId, cursor) {
   if (!fresh.length) return { line: null, cursor: next, done: false };
   const from = [...new Set(fresh.map((m) => m.kind === "human" ? "HUMAN" : m.sender))].join(", ");
   return {
-    line: `[muster] New message for you in room ${roomId2} from ${from}: call wait_for_turn(room_id="${roomId2}", agent_id="${agentId}").`,
+    line: store2.reveal(
+      `[muster] New message for you in room ${roomId2} from ${from}: call wait_for_turn(room_id="${roomId2}", agent_id="${agentId}").`
+    ),
     cursor: next,
     done: false
   };
@@ -4739,10 +5479,10 @@ function listenStep(store2, roomId2, agentId, cursor) {
 
 // apps/muster-plugin/src/serve.ts
 import { createHash as createHash4, randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
-import { chmodSync as chmodSync3, existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync3, renameSync as renameSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { chmodSync as chmodSync3, existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync4, renameSync as renameSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
-import { dirname as dirname4, join as join6 } from "node:path";
+import { dirname as dirname4, join as join7 } from "node:path";
 
 // apps/muster-plugin/src/serve-page.ts
 function pickLang(language) {
@@ -5691,10 +6431,10 @@ function qrLines(text, quiet2 = 2) {
 var DEFAULT_PORT = 7733;
 var BODY_LIMIT = 64 * 1024;
 var HEARTBEAT_MS = 2e4;
-var servePath = () => join6(musterHome(), "serve.json");
+var servePath = () => join7(musterHome(), "serve.json");
 function readTokens(path) {
   if (!existsSync4(path)) return [];
-  const parsed = JSON.parse(readFileSync3(path, "utf8"));
+  const parsed = JSON.parse(readFileSync4(path, "utf8"));
   return Array.isArray(parsed.tokens) ? parsed.tokens : [];
 }
 function serveToken(path = servePath(), { rotate = false, now = Date.now } = {}) {
@@ -5839,12 +6579,12 @@ data: ${state}
       if (room.last_message_id <= cursor) continue;
       for (const m of this.store.messages(room.id, cursor))
         this.broadcast(`event: message
-data: ${JSON.stringify(m)}
+data: ${this.store.reveal(JSON.stringify(m))}
 
 `);
       this.cursors.set(room.id, room.last_message_id);
     }
-    const now = JSON.stringify(state);
+    const now = this.store.reveal(JSON.stringify(state));
     if (now !== this.last) {
       this.last = now;
       this.broadcast(`event: state
@@ -5882,6 +6622,7 @@ async function startServe(opts) {
     if (!who2)
       return sendJson(res, 401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
     if (who2.role !== "human") return sendJson(res, 403, { error: "forbidden" });
+    const send = (status, body) => sendJson(res, status, JSON.parse(store2.reveal(JSON.stringify(body))));
     const path = url.pathname;
     const method = req.method ?? "GET";
     const only = (allowed) => {
@@ -5890,7 +6631,7 @@ async function startServe(opts) {
     let m;
     if (path === "/api/state") {
       only("GET");
-      return sendJson(res, 200, roomState(store2));
+      return send(200, roomState(store2));
     }
     if (path === "/api/events") {
       only("GET");
@@ -5902,8 +6643,7 @@ async function startServe(opts) {
       const after = count(url.searchParams.get("after"), "after") ?? 0;
       const last = count(url.searchParams.get("last"), "last");
       const messages = store2.messages(r.id, after);
-      return sendJson(
-        res,
+      return send(
         200,
         last === void 0 ? messages : messages.slice(Math.max(0, messages.length - last))
       );
@@ -5916,7 +6656,7 @@ async function startServe(opts) {
       if (r.status !== "open") throw new HttpError(409, `room ${r.id} is ${r.status}`);
       const message = store2.say(r.id, text.trim());
       events.tick();
-      return sendJson(res, 201, message);
+      return send(201, message);
     }
     if (m = /^\/api\/rooms\/([^/]+)\/ledger\/L?(\d+)$/i.exec(path)) {
       only("POST");
@@ -5935,7 +6675,7 @@ async function startServe(opts) {
         throw new HttpError(409, `L${id} is already ${item.status}`);
       const done = store2.humanResolve(r.id, id, action, text ?? "");
       events.tick();
-      return sendJson(res, 200, done);
+      return send(200, done);
     }
     throw new HttpError(404, "not found");
   }
@@ -5966,11 +6706,11 @@ async function startServe(opts) {
   for (const host of opts.hosts) {
     const server = createServer((req, res) => void handle(req, res));
     try {
-      await new Promise((resolve4, reject) => {
+      await new Promise((resolve6, reject) => {
         server.once("error", reject);
         server.listen(port, host, () => {
           server.off("error", reject);
-          resolve4();
+          resolve6();
         });
       });
     } catch (err) {
@@ -5994,8 +6734,8 @@ async function startServe(opts) {
       events.close();
       await Promise.all(
         servers.map(
-          (s) => new Promise((resolve4) => {
-            s.close(() => resolve4());
+          (s) => new Promise((resolve6) => {
+            s.close(() => resolve6());
             s.closeAllConnections();
           })
         )
@@ -6052,15 +6792,51 @@ ${qr.join("\n")}`);
     `
 Open ${phone ? "the link on your phone" : "the link"}. It carries the token, which is the password: keep it private, and replace it with muster serve --new-token. Ctrl-C stops.`
   );
-  await new Promise((resolve4) => {
-    const stop = () => void served.close().then(resolve4);
+  await new Promise((resolve6) => {
+    const stop = () => void served.close().then(resolve6);
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
   });
 }
 
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.6.0";
+var VERSION = "0.6.1";
+
+// apps/muster-plugin/src/agent-process.ts
+import { execFileSync } from "node:child_process";
+var AGENTS = /* @__PURE__ */ new Set(["claude", "codex", "agy", "grok"]);
+var NO_AGENT_PID = 1;
+function isAgentCommand(command2) {
+  return command2.trim().split(/\s+/).slice(0, 2).some((word) => AGENTS.has(word.split("/").at(-1) ?? ""));
+}
+function processes() {
+  const out = execFileSync("ps", ["-axo", "pid=,ppid=,command="], {
+    encoding: "utf8",
+    timeout: 5e3,
+    maxBuffer: 16 * 1024 * 1024
+  });
+  const all = /* @__PURE__ */ new Map();
+  for (const line2 of out.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line2);
+    if (m) all.set(Number(m[1]), { ppid: Number(m[2]), command: m[3] });
+  }
+  return all;
+}
+function agentPid(from = process.ppid, list = processes) {
+  let all;
+  try {
+    all = list();
+  } catch {
+    return NO_AGENT_PID;
+  }
+  for (let pid = from, steps = 0; pid > 1 && steps < 30; steps++) {
+    const p = all.get(pid);
+    if (!p) break;
+    if (isAgentCommand(p.command)) return pid;
+    pid = p.ppid;
+  }
+  return NO_AGENT_PID;
+}
 
 // apps/muster-plugin/src/todos-format.ts
 var DAY_MS = 864e5;
@@ -6115,37 +6891,1147 @@ function formatTodos(list, untriaged, now) {
   return shown2.map(([name, rows]) => [`${name} (${rows.length})`, ...rows].join("\n")).join("\n\n");
 }
 
+// apps/muster-plugin/src/google-auth.ts
+import { spawn as spawn2 } from "node:child_process";
+import { createHash as createHash5, randomBytes as randomBytes6 } from "node:crypto";
+import { existsSync as existsSync5, readdirSync as readdirSync2, rmSync as rmSync2 } from "node:fs";
+import { createServer as createServer2 } from "node:http";
+import { homedir as homedir4 } from "node:os";
+import { join as join8 } from "node:path";
+
+// apps/muster-plugin/src/reader-common.ts
+import { mkdirSync as mkdirSync5, readFileSync as readFileSync5, renameSync as renameSync6, writeFileSync as writeFileSync4 } from "node:fs";
+import { dirname as dirname5 } from "node:path";
+var HTTP_MS = 15e3;
+var AT_ONCE = 5;
+var SignedOutError = class extends Error {
+};
+function writePrivate(path, value) {
+  const dir = dirname5(path);
+  mkdirSync5(dir, { recursive: true, mode: 448 });
+  tighten(dir, 448);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync4(tmp, JSON.stringify(value), { mode: 384 });
+  renameSync6(tmp, path);
+}
+function readJson2(path) {
+  try {
+    const v = JSON.parse(readFileSync5(path, "utf8"));
+    return v && typeof v === "object" ? v : void 0;
+  } catch {
+    return void 0;
+  }
+}
+async function each(items, work, atOnce = AT_ONCE) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(atOnce, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await work(items[i]);
+      }
+    })
+  );
+  return out;
+}
+var unescapeHtml = (s) => s.replace(/&#(\d{1,6});/g, (_, n2) => String.fromCodePoint(Math.min(Number(n2), 1114111))).replace(
+  /&(lt|gt|quot|amp);/g,
+  (_, n2) => ({ lt: "<", gt: ">", quot: '"', amp: "&" })[n2]
+);
+var tidy = (s, max) => cap(escapeHidden(s.replace(/\s+/g, " ").trim()), max);
+var reason = (err) => tidy(err instanceof Error ? err.message : String(err), 200) || "unknown error";
+
+// apps/muster-plugin/src/google-auth.ts
+var SCOPE = "https://www.googleapis.com/auth/";
+var MAIL_SCOPE = `${SCOPE}gmail.metadata`;
+var CHAT_SCOPES = [
+  `${SCOPE}chat.spaces.readonly`,
+  `${SCOPE}chat.messages.readonly`,
+  `${SCOPE}chat.users.readstate.readonly`
+];
+var AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+var TOKEN_URL = "https://oauth2.googleapis.com/token";
+var SIGN_IN_MS = 5 * 6e4;
+var dirOf = (home) => join8(home, "google");
+var appPath = (home) => join8(dirOf(home), "app.json");
+function checkEmail(value) {
+  const email = value.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._%+-]*@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(email))
+    throw new Error("Give a Google account as an address, such as name@example.com.");
+  return email;
+}
+var hasChat = (email) => !/@(gmail|googlemail)\.com$/.test(email);
+function appIn(path) {
+  const raw = readJson2(path);
+  const o = raw?.installed ?? raw;
+  return typeof o?.client_id === "string" && typeof o.client_secret === "string" ? { client_id: o.client_id, client_secret: o.client_secret } : void 0;
+}
+var googleApp = (home) => appIn(appPath(home)) !== void 0;
+function saveGoogleApp(home, path) {
+  const app = appIn(path);
+  if (!app) throw new Error("That file holds no Google OAuth app (client_id and client_secret).");
+  writePrivate(appPath(home), app);
+}
+function appCandidates(userHome = homedir4()) {
+  const dir = join8(userHome, ".google_workspace_mcp", "credentials");
+  if (!existsSync5(dir)) return [];
+  return readdirSync2(dir).filter((f) => /@.+\.json$/.test(f) && appIn(join8(dir, f))).sort().map((f) => ({ path: join8(dir, f), email: f.slice(0, -".json".length) }));
+}
+function googleAccounts(home) {
+  if (!existsSync5(dirOf(home))) return [];
+  return readdirSync2(dirOf(home)).filter((f) => /@.+\.json$/.test(f)).map((f) => f.slice(0, -".json".length)).filter((email) => account(home, email)).sort();
+}
+var accountPath = (home, email) => join8(dirOf(home), `${checkEmail(email)}.json`);
+function account(home, email) {
+  const a = readJson2(accountPath(home, email));
+  return a?.email && a.sub && a.refresh_token && Array.isArray(a.scopes) ? a : void 0;
+}
+function forgetAccount(home, email) {
+  rmSync2(accountPath(home, email), { force: true });
+}
+async function post(fetcher, body) {
+  const res = await fetcher(TOKEN_URL, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(body).toString(),
+    signal: AbortSignal.timeout(HTTP_MS)
+  });
+  const out = await res.json().catch(() => ({}));
+  if (out.error === "invalid_grant") throw new SignedOutError("Google signed this account out.");
+  if (!res.ok) throw new Error(`Google refused the sign-in (${String(out.error ?? res.status)}).`);
+  return out;
+}
+async function accessToken(home, a, fetcher) {
+  const app = appIn(appPath(home));
+  if (!app) throw new Error("No Google app is set; add the account again.");
+  const out = await post(fetcher, {
+    ...app,
+    grant_type: "refresh_token",
+    refresh_token: a.refresh_token
+  });
+  if (typeof out.access_token !== "string") throw new Error("Google gave no access token.");
+  return out.access_token;
+}
+function openBrowser(url) {
+  const cmd = process.platform === "darwin" ? "open" : "xdg-open";
+  if (process.platform === "win32") return;
+  const child = spawn2(cmd, [url], { stdio: "ignore", detached: true });
+  child.on("error", () => void 0);
+  child.unref();
+}
+async function signIn(home, value, opts = {}) {
+  const email = checkEmail(value);
+  const app = appIn(appPath(home));
+  if (!app) throw new Error("No Google app is set: name a file that holds one with --app <file>.");
+  const verifier = randomBytes6(32).toString("base64url");
+  const state = randomBytes6(16).toString("base64url");
+  const asked = ["openid", "email", MAIL_SCOPE, ...hasChat(email) ? CHAT_SCOPES : []];
+  const server = createServer2();
+  await new Promise((ok, bad) => {
+    server.once("error", bad);
+    server.listen(0, "127.0.0.1", ok);
+  });
+  const redirect = `http://127.0.0.1:${server.address().port}`;
+  let timer2;
+  try {
+    const code = new Promise((ok, bad) => {
+      timer2 = setTimeout(
+        () => bad(new Error("Nobody finished the sign-in in the browser.")),
+        opts.timeoutMs ?? SIGN_IN_MS
+      );
+      server.on("request", (req, res) => {
+        const q = new URL(req.url ?? "/", redirect).searchParams;
+        if (q.get("state") !== state) {
+          res.writeHead(404).end();
+          return;
+        }
+        const got = q.get("code");
+        res.writeHead(200, { "content-type": "text/plain; charset=utf-8", connection: "close" }).end(got ? "Muster has the answer. You can close this tab." : "Muster was not allowed.");
+        if (got) ok(got);
+        else bad(new Error(`The sign-in was not allowed (${q.get("error") ?? "no code"}).`));
+      });
+    });
+    const url = `${AUTH_URL}?${new URLSearchParams({
+      client_id: app.client_id,
+      redirect_uri: redirect,
+      response_type: "code",
+      scope: asked.join(" "),
+      state,
+      code_challenge: createHash5("sha256").update(verifier).digest("base64url"),
+      code_challenge_method: "S256",
+      access_type: "offline",
+      prompt: "consent",
+      login_hint: email
+    }).toString()}`;
+    opts.say?.(`Sign in as ${email} in the browser. If none opened, open this address:
+${url}`);
+    (opts.open ?? openBrowser)(url);
+    const out = await post(opts.fetch ?? fetch, {
+      ...app,
+      grant_type: "authorization_code",
+      code: await code,
+      code_verifier: verifier,
+      redirect_uri: redirect
+    });
+    const claims = JSON.parse(
+      Buffer.from(String(out.id_token ?? "").split(".")[1] ?? "", "base64url").toString() || "{}"
+    );
+    if (claims.email?.toLowerCase() !== email || !claims.sub)
+      throw new Error(`The browser signed in another account, not ${email}. Nothing was saved.`);
+    const scopes = String(out.scope ?? "").split(" ").filter((s) => asked.includes(s));
+    if (!scopes.includes(MAIL_SCOPE))
+      throw new Error("Reading mail headers was not allowed, so nothing was saved. Try again.");
+    if (typeof out.refresh_token !== "string")
+      throw new Error("Google gave no lasting sign-in, so nothing was saved. Try again.");
+    const saved = { email, sub: claims.sub, refresh_token: out.refresh_token, scopes };
+    writePrivate(accountPath(home, email), saved);
+    return saved;
+  } finally {
+    clearTimeout(timer2);
+    server.close();
+    server.closeAllConnections();
+  }
+}
+
+// apps/muster-plugin/src/slack-auth.ts
+import { existsSync as existsSync6, readdirSync as readdirSync3, rmSync as rmSync3 } from "node:fs";
+import { join as join9 } from "node:path";
+var SLACK_API = "https://slack.com/api/";
+var SLACK_SCOPES = [
+  "channels:read",
+  "groups:read",
+  "im:history",
+  "im:read",
+  "mpim:history",
+  "mpim:read",
+  "search:read",
+  "users:read"
+];
+var SLACK_MANIFEST = {
+  display_information: {
+    name: "Muster Inbox",
+    description: "Shows your unread Slack messages and mentions in Muster, on your own computer."
+  },
+  oauth_config: { scopes: { user: SLACK_SCOPES } },
+  settings: {
+    org_deploy_enabled: false,
+    socket_mode_enabled: false,
+    token_rotation_enabled: false
+  }
+};
+var slackAppUrl = () => `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(SLACK_MANIFEST))}`;
+var dirOf2 = (home) => join9(home, "slack");
+var pathOf = (home, team) => join9(dirOf2(home), `${team}.json`);
+function slackWorkspaces(home) {
+  if (!existsSync6(dirOf2(home))) return [];
+  return readdirSync3(dirOf2(home)).filter((f) => /^[TE]\w+\.json$/.test(f)).sort().map((f) => readJson2(join9(dirOf2(home), f))).filter((w) => Boolean(w?.team && w.url && w.user && w.token));
+}
+var slackWorkspace = (home, team) => slackWorkspaces(home).find((w) => w.team === team);
+function forgetSlack(home, team) {
+  if (slackWorkspace(home, team)) rmSync3(pathOf(home, team), { force: true });
+}
+async function connectSlack(home, value, fetcher = fetch) {
+  const token = value.trim();
+  if (!/^xoxp-[\w-]+$/.test(token))
+    throw new Error("That is not a User OAuth Token: it starts with xoxp-.");
+  const res = await fetcher(`${SLACK_API}auth.test`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(HTTP_MS)
+  });
+  const who2 = await res.json().catch(() => ({}));
+  if (who2.ok !== true)
+    throw new Error(`Slack did not take the token (${String(who2.error ?? res.status)}).`);
+  const { team_id: team, user_id: user, url } = who2;
+  if (typeof team !== "string" || !/^[TE]\w+$/.test(team) || typeof user !== "string" || !/^\w+$/.test(user) || typeof url !== "string" || !/^https:\/\/[\w.-]+\.slack\.com\/$/.test(url))
+    throw new Error("Slack did not say whose token this is; nothing was saved.");
+  const scopes = (res.headers.get("x-oauth-scopes") ?? "").split(",").map((s) => s.trim()).filter((s) => s && s !== "identify");
+  const missing = SLACK_SCOPES.filter((s) => !scopes.includes(s));
+  if (missing.length)
+    throw new Error(
+      `The Slack app lacks ${missing.join(", ")}. Add them, reinstall it, try again.`
+    );
+  const more = scopes.filter((s) => !SLACK_SCOPES.includes(s));
+  if (more.length)
+    throw new Error(
+      `This token can do more than the Inbox needs (${more.join(", ")}); nothing was saved. Use an app of its own.`
+    );
+  const saved = { team, name: String(who2.team ?? team), url, user, token };
+  writePrivate(pathOf(home, team), saved);
+  return saved;
+}
+
+// apps/muster-plugin/src/reader-slack.ts
+var SLACK_INTERVAL_MS = 5 * 6e4;
+var RECENT_MS = 7 * 24 * 60 * 6e4;
+var DIRECTS = 40;
+var AT_ONCE2 = 3;
+var TITLE_MAX = 160;
+var TEXT_MAX = 500;
+var NAMES_MAX = 500;
+var SIGN_IN_AGAIN = "signed out; connect it again";
+var SIGNED_OUT = [
+  "invalid_auth",
+  "not_authed",
+  "token_revoked",
+  "token_expired",
+  "account_inactive"
+];
+var empty = () => ({
+  tried: 0,
+  last: null,
+  error: "",
+  directs: {},
+  mentions: {},
+  asked: {},
+  names: {}
+});
+var metaKey = (team) => `reader_slack:${team}`;
+var sourceOf = (team) => `reader:slack:${team}`;
+var keyOf = (team, id) => `${sourceOf(team)}:${id}`;
+var AGAIN = "signed-out";
+function readState(meta2, team) {
+  try {
+    return { ...empty(), ...JSON.parse(meta2.metaGet(metaKey(team)) ?? "{}") };
+  } catch {
+    return empty();
+  }
+}
+function slackStatus(store2) {
+  return slackWorkspaces(store2.home).map(({ team, name }) => {
+    const s = readState(store2, team);
+    return { team, name, last_at: s.last, error: s.error };
+  });
+}
+function removeSlack(store2, team) {
+  const s = readState(store2, team);
+  forgetSlack(store2.home, team);
+  for (const id of [...Object.keys(s.directs), ...Object.keys(s.mentions), AGAIN])
+    resolve3(store2, team, id, "The workspace was removed from the Inbox.");
+  store2.metaSet(metaKey(team), JSON.stringify(empty()));
+}
+function resolve3(store2, team, id, text) {
+  const key = keyOf(team, id);
+  if (!store2.keyLive(key)) return false;
+  store2.signal({ source: sourceOf(team), key, text, resolves: true });
+  return true;
+}
+function caller(token, fetcher) {
+  return async (method, args = {}) => {
+    const res = await fetcher(`${SLACK_API}${method}?${new URLSearchParams(args)}`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(HTTP_MS)
+    });
+    if (res.status === 429) throw new Error(`Slack asked to slow down (${method})`);
+    const body = await res.json().catch(() => ({}));
+    if (body.ok) return body;
+    if (SIGNED_OUT.includes(body.error ?? "")) throw new SignedOutError(SIGN_IN_AGAIN);
+    throw new Error(`${method}: ${body.error ?? res.status}`);
+  };
+}
+var isId = (id) => /^[A-Z]\w+$/.test(id ?? "");
+var isTs = (ts) => /^\d+\.\d+$/.test(ts ?? "");
+var timeOf = (ts) => isTs(ts) ? Number(ts) * 1e3 : 0;
+var byPerson = (m) => isTs(m.ts) && !m.bot_id && isId(m.user) && m.user !== "USLACKBOT" && (!m.subtype || ["file_share", "thread_broadcast", "me_message"].includes(m.subtype));
+async function info(call, id) {
+  try {
+    return (await call("conversations.info", { channel: id })).channel;
+  } catch (err) {
+    if (err instanceof Error && err.message.endsWith("channel_not_found")) return void 0;
+    throw err;
+  }
+}
+async function direct(call, w, c, since) {
+  const channel = await info(call, c.id);
+  if (!channel || channel.unread_count_display === 0) return void 0;
+  const seen = Math.max(since, timeOf(channel.last_read));
+  const { messages = [] } = await call("conversations.history", {
+    channel: c.id,
+    oldest: (seen / 1e3).toFixed(6),
+    limit: "50"
+  });
+  const unread = messages.filter((m) => timeOf(m.ts) > seen);
+  const mine = unread.findIndex((m) => m.user === w.user);
+  const message = (mine < 0 ? unread : unread.slice(0, mine)).find(byPerson);
+  return message && { id: c.id, message, where: c.is_mpim ? "a group" : "" };
+}
+async function mentions2(call, w, since) {
+  const after = new Date(since - 24 * 60 * 6e4).toISOString().slice(0, 10);
+  const found = await call("search.messages", {
+    query: `<@${w.user}> after:${after}`,
+    sort: "timestamp",
+    sort_dir: "desc",
+    count: "100"
+  });
+  const newest = /* @__PURE__ */ new Map();
+  for (const m of found.messages?.matches ?? []) {
+    const c = m.channel;
+    if (!isId(c?.id) || c.is_im || c.is_mpim || newest.has(c.id)) continue;
+    if (!byPerson(m) || m.user === w.user || timeOf(m.ts) <= since) continue;
+    if (!m.text?.includes(`<@${w.user}`)) continue;
+    newest.set(c.id, m);
+  }
+  const waiting = await each(
+    [...newest],
+    async ([id, message]) => {
+      const channel = await info(call, id);
+      if (!channel || timeOf(message.ts) <= timeOf(channel.last_read)) return void 0;
+      return { id, message, where: `#${tidy(message.channel?.name ?? id, 60)}` };
+    },
+    AT_ONCE2
+  );
+  return waiting.filter((x) => x !== void 0);
+}
+async function learnNames(call, s, ids) {
+  const unknown = [...new Set(ids)].filter((id) => isId(id) && !(id in s.names));
+  const names = await each(
+    unknown,
+    async (user) => {
+      const res = await call("users.info", { user }).catch((err) => {
+        if (err instanceof SignedOutError) throw err;
+        return { user: void 0 };
+      });
+      const u = res.user;
+      return tidy(u?.profile?.display_name || u?.real_name || u?.name || "", 60);
+    },
+    AT_ONCE2
+  );
+  const known = Object.entries(s.names);
+  unknown.forEach((id, i) => names[i] && known.push([id, names[i]]));
+  s.names = Object.fromEntries(known.slice(-NAMES_MAX));
+}
+var MENTION = /<@(\w+)(?:\|[^>]*)?>/g;
+function plain(text, names) {
+  return unescapeHtml(
+    text.replace(MENTION, (_, id) => `@${names[id] ?? id}`).replace(/<#\w+\|([^>]*)>/g, "#$1").replace(/<!(\w+)[^>]*>/g, "@$1").replace(/<[^|>]+\|([^>]+)>/g, "$1").replace(/<(https?:[^>]+)>/g, "$1")
+  );
+}
+async function slackRound(store2, opts) {
+  const { now } = opts;
+  const due2 = slackWorkspaces(store2.home).filter(
+    (w) => opts.force || now - readState(store2, w.team).tried >= SLACK_INTERVAL_MS
+  );
+  if (!due2.length) return void 0;
+  if (!opts.fetch && process.env.VITEST) throw new Error("slackRound under vitest needs a fetch.");
+  const result = { filed: 0, closed: 0, errors: [] };
+  for (const w of due2) await readWorkspace(store2, w, opts.fetch ?? fetch, now, result);
+  return result;
+}
+async function readWorkspace(store2, w, fetcher, now, result) {
+  const s = readState(store2, w.team);
+  s.tried = now;
+  const same = () => slackWorkspace(store2.home, w.team)?.token === w.token;
+  try {
+    const call = caller(w.token, fetcher);
+    const since = now - RECENT_MS;
+    const all = await directs(call);
+    const has2 = (c) => c.id in s.directs && store2.keyLive(keyOf(w.team, c.id)) ? 0 : 1;
+    const asked = all.sort((a, b) => has2(a) - has2(b) || (s.asked[a.id] ?? 0) - (s.asked[b.id] ?? 0)).slice(0, DIRECTS);
+    const unread = (await each(asked, (c) => direct(call, w, c, since), AT_ONCE2)).filter(
+      (x) => x !== void 0
+    );
+    const named = await mentions2(call, w, since);
+    const speakers = [...unread, ...named].flatMap(({ message }) => [
+      message.user,
+      ...[...(message.text ?? "").matchAll(MENTION)].map((m) => m[1])
+    ]);
+    await learnNames(call, s, speakers);
+    if (!same()) return;
+    for (const c of asked) s.asked[c.id] = now;
+    const member = new Set(all.map((c) => c.id));
+    s.asked = Object.fromEntries(Object.entries(s.asked).filter(([id]) => member.has(id)));
+    const askedIds = new Set(asked.map((c) => c.id));
+    const settled = Object.keys(s.directs).filter((id) => askedIds.has(id) || !member.has(id));
+    file(store2, w, s, s.directs, unread, settled, now, result);
+    file(store2, w, s, s.mentions, named, Object.keys(s.mentions), now, result);
+    s.last = now;
+    s.error = "";
+    resolve3(store2, w.team, AGAIN, "It is connected again.");
+  } catch (err) {
+    if (!same()) return;
+    const out = err instanceof SignedOutError;
+    if (out && s.error !== SIGN_IN_AGAIN)
+      store2.signal({
+        source: sourceOf(w.team),
+        key: keyOf(w.team, AGAIN),
+        priority: "today",
+        text: `Slack no longer takes the token of ${w.name}. Connect it again with "Inbox: Slack Workspaces" in VS Code.`,
+        todo: { title: `Connect Slack again: ${w.name}`, priority: "today" }
+      });
+    s.error = reason(err);
+    result.errors.push(`Slack ${w.name}: ${s.error}`);
+  }
+  store2.metaSet(metaKey(w.team), JSON.stringify(s));
+}
+async function directs(call) {
+  const out = [];
+  let cursor = "";
+  do {
+    const res = await call("users.conversations", {
+      types: "im,mpim",
+      exclude_archived: "true",
+      limit: "200",
+      ...cursor ? { cursor } : {}
+    });
+    out.push(...res.channels ?? []);
+    cursor = res.response_metadata?.next_cursor ?? "";
+  } while (cursor && out.length < 2e3);
+  return out.filter((c) => isId(c.id) && !c.is_user_deleted && c.user !== "USLACKBOT");
+}
+function file(store2, w, s, known, waiting, settled, now, result) {
+  const still = new Set(waiting.map((x) => x.id));
+  for (const id of settled) {
+    if (still.has(id)) continue;
+    if (resolve3(store2, w.team, id, "It no longer waits there.")) result.closed++;
+    delete known[id];
+  }
+  for (const { id, message, where } of waiting) {
+    if (known[id] === message.ts) continue;
+    known[id] = message.ts;
+    const who2 = `${s.names[message.user] ?? "Someone"}${where ? ` in ${where}` : ""}`;
+    const said = tidy(plain(message.text ?? "", s.names), TEXT_MAX) || "(no text)";
+    const title = `${who2}: ${cap(said, TITLE_MAX)}`;
+    if (!store2.keyLive(keyOf(w.team, id))) result.filed++;
+    store2.signal(
+      {
+        source: sourceOf(w.team),
+        key: keyOf(w.team, id),
+        priority: "today",
+        text: [who2, said, `${w.url}archives/${id}/p${message.ts.replace(".", "")}`].join("\n"),
+        todo: { title, priority: "today" }
+      },
+      Math.min(timeOf(message.ts), now)
+    );
+  }
+}
+
+// apps/muster-plugin/src/reader-google.ts
+var GOOGLE_INTERVAL_MS = 5 * 6e4;
+var RECENT_MS2 = 7 * 24 * 60 * 6e4;
+var THREADS = 50;
+var AT_A_TIME = 10;
+var LOOKED_AT = ["CATEGORY_PERSONAL", "IMPORTANT"];
+var SUBJECT_MAX = 160;
+var TEXT_MAX2 = 500;
+var GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me";
+var CHAT = "https://chat.googleapis.com/v1";
+var empty2 = () => ({
+  tried: 0,
+  last: null,
+  error: "",
+  chat_error: "",
+  threads: {},
+  mail: {},
+  spaces: {}
+});
+var metaKey2 = (email) => `reader_google:${email}`;
+function readState2(meta2, email) {
+  try {
+    return { ...empty2(), ...JSON.parse(meta2.metaGet(metaKey2(email)) ?? "{}") };
+  } catch {
+    return empty2();
+  }
+}
+function googleStatus(store2) {
+  return googleAccounts(store2.home).map((email) => {
+    const s = readState2(store2, email);
+    const chat = canChat(account(store2.home, email)) ? s.chat_error || "on" : "off";
+    return { email, last_at: s.last, error: s.error, chat };
+  });
+}
+var SIGN_IN_AGAIN2 = "signed out; sign in again";
+var canChat = (a) => Boolean(a && CHAT_SCOPES.every((s) => a.scopes.includes(s)));
+var mailKey = (email, thread) => `reader:gmail:${email}:${thread}`;
+var SIGNED_OUT2 = "signed-out";
+var sourceOf2 = (key) => key.slice(0, key.lastIndexOf(":"));
+var chatKey = (email, space) => `reader:google-chat:${email}:${space}`;
+function removeGoogle(store2, email) {
+  const s = readState2(store2, email);
+  forgetAccount(store2.home, email);
+  const text = `${email} was removed from the Inbox.`;
+  const keys = [
+    ...[...Object.keys(s.mail), SIGNED_OUT2].map((id) => mailKey(email, id)),
+    ...Object.keys(s.spaces).map((id) => chatKey(email, id))
+  ];
+  for (const key of keys)
+    if (store2.keyLive(key)) store2.signal({ source: sourceOf2(key), key, text, resolves: true });
+  store2.metaSet(metaKey2(email), JSON.stringify(empty2()));
+}
+var HttpError2 = class extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+};
+function getter(token, fetcher) {
+  return async (url) => {
+    const res = await fetcher(url, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(HTTP_MS)
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok)
+      throw new HttpError2(res.status, `${res.status}: ${body.error?.message ?? "no reason given"}`);
+    return body;
+  };
+}
+var HEADERS = [
+  "From",
+  "Subject",
+  "List-Unsubscribe",
+  "List-Id",
+  "Precedence",
+  "Auto-Submitted",
+  "Feedback-ID"
+];
+var LEFT_OUT = ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS", "SPAM", "TRASH"];
+var header = (m, name) => m.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
+var has = (m, label) => m.labelIds?.includes(label) ?? false;
+function isAutomatic(m) {
+  const auto = header(m, "Auto-Submitted").trim().toLowerCase();
+  return Boolean(
+    has(m, "CATEGORY_UPDATES") || header(m, "List-Unsubscribe") || header(m, "List-Id") || header(m, "Feedback-ID") || /bulk|list|junk/i.test(header(m, "Precedence")) || auto && auto !== "no" || /(no|do[-_.]?not)[-_.]?reply|notifications?@|mailer-daemon@/i.test(header(m, "From"))
+  );
+}
+function sender(from) {
+  const [, name = "", address = ""] = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(from) ?? [];
+  return tidy(name || address || from, 60) || "someone";
+}
+async function readThread(get, id) {
+  const q = HEADERS.map((h) => `metadataHeaders=${h}`).join("&");
+  try {
+    return await get(`${GMAIL}/threads/${id}?format=metadata&${q}`);
+  } catch (err) {
+    if (err instanceof HttpError2 && err.status === 404) return void 0;
+    throw err;
+  }
+}
+function mailTodo(email, t, now) {
+  const last = t.messages?.at(-1);
+  if (!last || has(last, "SENT") || LEFT_OUT.some((l) => has(last, l))) return void 0;
+  const at = Number(last.internalDate);
+  if (!(now - at < RECENT_MS2)) return void 0;
+  const auto = isAutomatic(last);
+  if (auto && (!has(last, "IMPORTANT") || /@github\.com\b/i.test(header(last, "From"))))
+    return void 0;
+  const subject = tidy(header(last, "Subject"), SUBJECT_MAX) || "(no subject)";
+  const title = `${sender(header(last, "From"))}: ${subject}`;
+  return {
+    auto,
+    source: `reader:gmail:${email}`,
+    key: mailKey(email, t.id),
+    title,
+    text: [
+      title,
+      tidy(unescapeHtml(last.snippet ?? ""), TEXT_MAX2),
+      `https://mail.google.com/mail/?authuser=${encodeURIComponent(email)}#all/${t.id}`
+    ].filter(Boolean).join("\n"),
+    priority: auto ? "info" : "today",
+    at: Math.min(at, now)
+  };
+}
+function mailOver(t, auto) {
+  const messages = t?.messages ?? [];
+  const last = messages.at(-1);
+  if (!last || !messages.some((m) => has(m, "INBOX")) || has(last, "SENT")) return true;
+  return auto && !messages.some((m) => has(m, "UNREAD"));
+}
+async function readMail(get, a, s, live, now) {
+  const threads = {};
+  const fresh = [];
+  let left = THREADS;
+  for (const label of LOOKED_AT) {
+    const list = await get(
+      `${GMAIL}/messages?labelIds=INBOX&labelIds=UNREAD&labelIds=${label}&maxResults=200`
+    );
+    const unread = /* @__PURE__ */ new Map();
+    for (const m of list.messages ?? []) {
+      if (!/^[\w-]+$/.test(m.threadId) || m.threadId in threads || unread.has(m.threadId)) continue;
+      if (s.threads[m.threadId] === m.id) threads[m.threadId] = m.id;
+      else unread.set(m.threadId, m.id);
+    }
+    const waiting = [...unread];
+    while (waiting.length && left > 0) {
+      const batch = waiting.splice(0, Math.min(AT_A_TIME, left));
+      left -= batch.length;
+      const read = await each(batch, ([id]) => readThread(get, id));
+      for (const [id, newest] of batch) threads[id] = newest;
+      fresh.push(...read.filter((t) => t !== void 0));
+      if (read.some((t) => now - Number(t?.messages?.at(-1)?.internalDate ?? now) >= RECENT_MS2))
+        for (const [id, newest] of waiting.splice(0)) threads[id] = newest;
+    }
+  }
+  const byId = new Map(fresh.map((t) => [t.id, t]));
+  const open = Object.keys(s.mail).filter((id) => live(mailKey(a.email, id)));
+  const others = open.filter((id) => !byId.has(id));
+  const reread = await each(others, (id) => readThread(get, id));
+  const current = new Map(others.map((id, i) => [id, reread[i]]));
+  const out = { todos: [], over: [], next: {} };
+  const mail = {};
+  for (const id of open) {
+    if (mailOver(byId.get(id) ?? current.get(id), s.mail[id].auto))
+      out.over.push({ source: `reader:gmail:${a.email}`, key: mailKey(a.email, id) });
+    else mail[id] = s.mail[id];
+  }
+  for (const t of fresh) {
+    const todo = mailTodo(a.email, t, now);
+    if (!todo) continue;
+    const { auto, ...rest2 } = todo;
+    out.todos.push(rest2);
+    mail[t.id] = { auto };
+  }
+  out.next = { mail, threads };
+  return out;
+}
+async function allSpaces(get) {
+  const out = [];
+  let page = "";
+  do {
+    const q = new URLSearchParams({ pageSize: "1000", ...page ? { pageToken: page } : {} });
+    const res = await get(`${CHAT}/spaces?${q}`);
+    out.push(...res.spaces ?? []);
+    page = res.nextPageToken ?? "";
+  } while (page && out.length < 5e3);
+  return out.filter((s) => /^spaces\/[\w-]+$/.test(s.name));
+}
+async function readChat(get, a, s, live, now) {
+  const me = `users/${a.sub}`;
+  const since = now - RECENT_MS2;
+  const source = `reader:google-chat:${a.email}`;
+  const active = (await allSpaces(get)).filter(
+    (x) => !x.singleUserBotDm && Date.parse(x.lastActiveTime ?? "") > since
+  );
+  const waiting = await each(active, async (space) => {
+    const read = await get(
+      `${CHAT}/users/me/${space.name}/spaceReadState`
+    );
+    const seen = Math.max(since, Date.parse(read.lastReadTime ?? "") || 0);
+    if (Date.parse(space.lastActiveTime) <= seen) return void 0;
+    const q = new URLSearchParams({
+      filter: `createTime > "${new Date(seen).toISOString()}"`,
+      orderBy: "createTime DESC",
+      pageSize: "100"
+    });
+    const res = await get(`${CHAT}/${space.name}/messages?${q}`);
+    const messages = res.messages ?? [];
+    const mine = messages.findIndex((m) => m.sender?.name === me);
+    const later = mine < 0 ? messages : messages.slice(0, mine);
+    const mentionsMe = (m) => m.annotations?.some((x) => x.type === "USER_MENTION" && x.userMention?.user?.name === me);
+    const message = later.find(
+      (m) => m.sender?.type !== "BOT" && (space.spaceType !== "SPACE" || mentionsMe(m))
+    );
+    return message && { space, message };
+  });
+  const out = { todos: [], over: [], next: {} };
+  const spaces = {};
+  for (const w of waiting) {
+    if (!w) continue;
+    const id = w.space.name.slice("spaces/".length);
+    spaces[id] = w.message.name;
+    if (s.spaces[id] === w.message.name) continue;
+    const who2 = tidy(w.message.sender?.displayName ?? "", 60) || "Someone";
+    const where = tidy(w.space.displayName ?? "", 60);
+    const said = tidy(w.message.text ?? "", TEXT_MAX2) || "(no text)";
+    const link = /^https:\/\/(chat|mail)\.google\.com\/[\w/.?=&%#-]+$/.test(w.space.spaceUri ?? "");
+    out.todos.push({
+      source,
+      key: chatKey(a.email, id),
+      title: `${who2}${where ? ` in ${where}` : ""}: ${cap(said, SUBJECT_MAX)}`,
+      text: [
+        `${who2}${where ? ` in ${where}` : ""}`,
+        said,
+        link ? w.space.spaceUri : "https://chat.google.com/"
+      ].join("\n"),
+      priority: "today",
+      at: Math.min(Date.parse(w.message.createTime) || now, now)
+    });
+  }
+  for (const id of Object.keys(s.spaces))
+    if (!spaces[id] && live(chatKey(a.email, id)))
+      out.over.push({ source, key: chatKey(a.email, id) });
+  out.next.spaces = spaces;
+  return out;
+}
+async function googleRound(store2, opts) {
+  const { now } = opts;
+  const due2 = googleAccounts(store2.home).filter(
+    (email) => opts.force || now - readState2(store2, email).tried >= GOOGLE_INTERVAL_MS
+  );
+  if (!due2.length) return void 0;
+  if (!opts.fetch && process.env.VITEST) throw new Error("googleRound under vitest needs a fetch.");
+  const fetcher = opts.fetch ?? fetch;
+  const result = { filed: 0, closed: 0, errors: [] };
+  await Promise.all(due2.map((email) => readAccount(store2, email, fetcher, now, result)));
+  return result;
+}
+async function readAccount(store2, email, fetcher, now, result) {
+  const a = account(store2.home, email);
+  if (!a) return;
+  const s = readState2(store2, email);
+  s.tried = now;
+  const live = (key) => store2.keyLive(key);
+  const write = (c) => {
+    if (account(store2.home, email)?.refresh_token !== a.refresh_token) return;
+    for (const t of c.todos) {
+      const isNew = !store2.keyLive(t.key);
+      store2.signal(
+        {
+          source: t.source,
+          key: t.key,
+          priority: t.priority,
+          text: t.text,
+          todo: { title: t.title, priority: t.priority }
+        },
+        t.at
+      );
+      if (isNew) result.filed++;
+    }
+    for (const o of c.over) {
+      store2.signal({ ...o, text: "It no longer waits there.", resolves: true });
+      result.closed++;
+    }
+    Object.assign(s, c.next);
+  };
+  let get;
+  try {
+    get = getter(await accessToken(store2.home, a, fetcher), fetcher);
+    if (a.scopes.includes(MAIL_SCOPE)) write(await readMail(get, a, s, live, now));
+    s.last = now;
+    s.error = "";
+    if (live(mailKey(email, SIGNED_OUT2)))
+      store2.signal({
+        source: `reader:gmail:${email}`,
+        key: mailKey(email, SIGNED_OUT2),
+        text: "It is signed in again.",
+        resolves: true
+      });
+  } catch (err) {
+    const out = err instanceof SignedOutError;
+    if (out && s.error !== SIGN_IN_AGAIN2)
+      store2.signal({
+        source: `reader:gmail:${email}`,
+        key: mailKey(email, SIGNED_OUT2),
+        priority: "today",
+        text: `Google signed ${email} out, so the Inbox no longer reads its mail and Chat. Sign in again with "Inbox: Google Accounts" in VS Code, or: muster inbox google add ${email}`,
+        todo: { title: `Sign in to Google again: ${email}`, priority: "today" }
+      });
+    s.error = out ? SIGN_IN_AGAIN2 : reason(err);
+    result.errors.push(`${email}: ${s.error}`);
+  }
+  if (get && canChat(a)) {
+    try {
+      write(await readChat(get, a, s, live, now));
+      s.chat_error = "";
+    } catch (err) {
+      s.chat_error = reason(err);
+      result.errors.push(`${email} Chat: ${s.chat_error}`);
+    }
+  }
+  if (account(store2.home, email)?.refresh_token === a.refresh_token)
+    store2.metaSet(metaKey2(email), JSON.stringify(s));
+}
+
+// apps/muster-plugin/src/reader-github.ts
+import { execFile } from "node:child_process";
+import { existsSync as existsSync7 } from "node:fs";
+var GITHUB_SOURCE = "reader:github";
+var GH_INTERVAL_MS = 5 * 6e4;
+var GH_TIMEOUT_MS = 3e4;
+var CHECKS_GRACE_MS = 60 * 6e4;
+var ACTIVE_REPO_MS = 14 * 24 * 60 * 6e4;
+var SCOPE_MS = 24 * 60 * 6e4;
+var GONE_READS = 2;
+var TITLE_MAX2 = 160;
+var META = { on: "reader_github", state: "reader_github_state" };
+var empty3 = () => ({ tried: 0, last: null, error: "", scope: null, seen: {} });
+function readState3(meta2) {
+  try {
+    return { ...empty3(), ...JSON.parse(meta2.metaGet(META.state) ?? "{}") };
+  } catch {
+    return empty3();
+  }
+}
+var isOn = (meta2) => meta2.metaGet(META.on) === "on";
+var githubReader = (meta2) => isOn(meta2) ? "on" : "off";
+function setGithubReader(store2, value) {
+  const v = value.trim();
+  if (v !== "on" && v !== "off") throw new Error("inbox config github: use on or off.");
+  if (v === githubReader(store2)) return v;
+  store2.metaSet(META.on, v);
+  if (v === "off")
+    for (const key of Object.keys(readState3(store2).seen))
+      resolve4(store2, key, "The GitHub reader was turned off.");
+  store2.metaSet(META.state, JSON.stringify(empty3()));
+  return v;
+}
+function githubStatus(meta2) {
+  const s = readState3(meta2);
+  return { on: isOn(meta2), last_at: s.last, error: s.error, items: Object.keys(s.seen).length };
+}
+function ghBin(env = process.env, exists = existsSync7) {
+  if (env.MUSTER_GH_BIN) return env.MUSTER_GH_BIN;
+  return ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].find(exists) ?? "gh";
+}
+function runGh(args, bin = ghBin(), timeoutMs = GH_TIMEOUT_MS) {
+  return new Promise((done, reject) => {
+    execFile(
+      bin,
+      args,
+      {
+        timeout: timeoutMs,
+        killSignal: "SIGKILL",
+        maxBuffer: 8 * 1024 * 1024,
+        env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" }
+      },
+      (err, stdout, stderr) => {
+        const e = err;
+        if (!e || stdout.trimStart().startsWith("{")) done(stdout);
+        else if (e.code === "ENOENT") reject(new Error("The GitHub CLI (gh) was not found."));
+        else if (e.killed) reject(new Error(`gh took over ${timeoutMs / 1e3} s.`));
+        else reject(new Error(firstLine(stderr) || `gh stopped with code ${e.code ?? "?"}.`));
+      }
+    );
+  });
+}
+var firstLine = (s) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
+var VIEWER = "query{viewer{login organizations(first:100){nodes{login}}}}";
+var PR = "number title updatedAt repository{nameWithOwner} author{login}";
+var ISSUES = `issueCount pageInfo{hasNextPage endCursor} nodes{...on Issue{${PR}}}`;
+var MORE = `query($human:String!,$after:String!){
+  human:search(query:$human,type:ISSUE,first:100,after:$after){${ISSUES}}}`;
+var MORE_PAGES = 9;
+var READ = `query($human:String!){
+  review:search(query:"is:open is:pr review-requested:@me archived:false draft:false",type:ISSUE,first:50){
+    pageInfo{hasNextPage} nodes{...on PullRequest{${PR}}}}
+  mine:search(query:"is:open is:pr author:@me archived:false draft:false",type:ISSUE,first:50){
+    pageInfo{hasNextPage} nodes{...on PullRequest{${PR}
+      latestOpinionatedReviews(first:50){nodes{state author{login}}}
+      commits(last:1){nodes{commit{committedDate statusCheckRollup{state}}}}}}}
+  human:search(query:$human,type:ISSUE,first:100){${ISSUES}}
+  viewer{repositories(first:50,affiliations:[OWNER,ORGANIZATION_MEMBER],
+    ownerAffiliations:[OWNER,ORGANIZATION_MEMBER],isArchived:false,orderBy:{field:PUSHED_AT,direction:DESC}){
+    nodes{nameWithOwner pushedAt defaultBranchRef{name target{...on Commit{
+      history(first:10){nodes{statusCheckRollup{state}}}}}}}}}
+}`;
+var FAILED = /* @__PURE__ */ new Set(["FAILURE", "ERROR"]);
+var REPO = /^[\w.-]+\/[\w.-]+$/;
+var LOGIN = /^[\w.-]+$/;
+var keyOf2 = (kind, ref) => `${GITHUB_SOURCE}:${kind}:${ref}`;
+var kindOf = (key) => key.slice(GITHUB_SOURCE.length + 1).split(":")[0] ?? "";
+async function ask(run2, args) {
+  const out = await run2(["api", "graphql", ...args]);
+  let answer;
+  try {
+    answer = JSON.parse(out);
+  } catch {
+    throw new Error("GitHub gave an answer that is not JSON.");
+  }
+  if (!answer.data) throw new Error(answer.errors?.[0]?.message ?? "GitHub gave no data.");
+  return answer;
+}
+async function readScope(run2) {
+  const { data } = await ask(run2, ["-f", `query=${VIEWER}`]);
+  const viewer = data?.viewer;
+  const logins = [viewer?.login, ...(viewer?.organizations?.nodes ?? []).map((o) => o?.login)];
+  const ok = logins.filter((l) => Boolean(l && LOGIN.test(l)));
+  if (!ok.length) throw new Error("GitHub did not say who is signed in.");
+  return ok;
+}
+async function readMore(run2, answer, human) {
+  const all = answer.data?.human;
+  for (let i = 0; i < MORE_PAGES && all?.pageInfo?.hasNextPage; i++) {
+    const after = all.pageInfo.endCursor;
+    if (!after) return;
+    const next = await ask(run2, [
+      "-f",
+      `query=${MORE}`,
+      "-f",
+      `human=${human}`,
+      "-f",
+      `after=${after}`
+    ]);
+    if (next.errors?.length) answer.errors = [...answer.errors ?? [], ...next.errors];
+    if (!next.data?.human) return;
+    all.nodes = [...all.nodes ?? [], ...next.data.human.nodes ?? []];
+    all.pageInfo = next.data.human.pageInfo ?? {};
+  }
+}
+function parse(answer, now) {
+  const data = answer.data ?? {};
+  const read = { items: [], over: /* @__PURE__ */ new Set(), whole: /* @__PURE__ */ new Set() };
+  const entries = (search2, kinds) => {
+    const nodes = search2?.nodes ?? [];
+    const good = nodes.filter(
+      (n2) => Number.isInteger(n2?.number) && REPO.test(n2?.repository?.nameWithOwner ?? "")
+    );
+    if (search2?.nodes && search2.pageInfo?.hasNextPage === false && good.length === nodes.length && // an issue that changed between two pages may have slipped past both
+    new Set(good.map((n2) => `${n2.repository.nameWithOwner}#${n2.number}`)).size >= (search2.issueCount ?? 0) && !answer.errors?.length)
+      for (const k of kinds) read.whole.add(k);
+    return good;
+  };
+  const item = (kind, n2, path, title, priority, by = n2.author?.login) => {
+    const repo = n2.repository.nameWithOwner;
+    const at = Date.parse(n2.updatedAt);
+    const name = cap(escapeHidden(String(n2.title).replace(/\s+/g, " ").trim()), TITLE_MAX2);
+    return {
+      key: keyOf2(kind, `${repo}#${n2.number}`),
+      title: `${title(`${repo.split("/")[1]}#${n2.number}`)}: ${name}`,
+      by: by && LOGIN.test(by) ? by : "",
+      url: `https://github.com/${repo}/${path}/${n2.number}`,
+      priority,
+      at: Number.isFinite(at) ? Math.min(at, now) : now
+    };
+  };
+  for (const n2 of entries(data.review, ["review"]))
+    read.items.push(item("review", n2, "pull", (ref) => `Review ${ref}`, "today"));
+  for (const n2 of entries(data.human, ["human"]))
+    read.items.push(item("human", n2, "issues", (ref) => `${ref} needs you`, "week"));
+  for (const n2 of entries(data.mine, ["changes", "checks"])) {
+    const asked = n2.latestOpinionatedReviews?.nodes?.find((r) => r?.state === "CHANGES_REQUESTED");
+    if (asked)
+      read.items.push(
+        item(
+          "changes",
+          n2,
+          "pull",
+          (ref) => `Changes requested on ${ref}`,
+          "today",
+          asked.author?.login
+        )
+      );
+    const commit = n2.commits?.nodes?.[0]?.commit;
+    const state = commit?.statusCheckRollup?.state;
+    if (state === "SUCCESS" || !state) {
+      read.over.add(keyOf2("checks", `${n2.repository.nameWithOwner}#${n2.number}`));
+      continue;
+    }
+    const checks = item("checks", n2, "pull", (ref) => `Checks fail on ${ref}`, "week");
+    const early = !FAILED.has(state) || now - Date.parse(commit.committedDate) < CHECKS_GRACE_MS;
+    read.items.push({ ...checks, early });
+  }
+  for (const r of data.viewer?.repositories?.nodes ?? []) {
+    if (!r?.defaultBranchRef || !REPO.test(r.nameWithOwner)) continue;
+    const key = keyOf2("main", r.nameWithOwner);
+    const state = r.defaultBranchRef.target?.history?.nodes?.find((c) => c?.statusCheckRollup)?.statusCheckRollup?.state;
+    const pushed = Date.parse(r.pushedAt ?? "");
+    if (state === "SUCCESS") read.over.add(key);
+    else if (state && FAILED.has(state) && now - pushed < ACTIVE_REPO_MS)
+      read.items.push({
+        key,
+        title: `CI fails on ${r.nameWithOwner.split("/")[1]} ${cap(escapeHidden(r.defaultBranchRef.name), 60)}`,
+        by: "",
+        url: `https://github.com/${r.nameWithOwner}/actions`,
+        priority: "today",
+        at: Math.min(pushed, now)
+      });
+  }
+  return read;
+}
+function resolve4(store2, key, text) {
+  store2.signal({ source: GITHUB_SOURCE, key, text, resolves: true });
+}
+async function githubRound(store2, opts) {
+  const { now } = opts;
+  if (!isOn(store2)) return void 0;
+  const state = readState3(store2);
+  if (!opts.force && now - state.tried < GH_INTERVAL_MS) return void 0;
+  if (!opts.run && process.env.VITEST && !process.env.MUSTER_GH_BIN)
+    throw new Error("githubRound under vitest needs a runner or MUSTER_GH_BIN.");
+  const run2 = opts.run ?? ((args) => runGh(args));
+  const save = () => store2.metaSet(META.state, JSON.stringify(state));
+  state.tried = now;
+  let read;
+  try {
+    if (!state.scope || now - state.scope.at > SCOPE_MS)
+      state.scope = { at: now, logins: await readScope(run2) };
+    const human = [
+      "is:open is:issue label:needs-human archived:false sort:created-asc",
+      ...state.scope.logins.map((l) => `user:${l}`)
+    ].join(" ");
+    const answer = await ask(run2, ["-f", `query=${READ}`, "-f", `human=${human}`]);
+    await readMore(run2, answer, human);
+    read = parse(answer, now);
+  } catch (err) {
+    if (!isOn(store2)) return void 0;
+    state.error = cap(escapeHidden(firstLine(err.message)), 200) || "unknown error";
+    save();
+    return { error: state.error };
+  }
+  if (!isOn(store2)) return void 0;
+  let filed = 0;
+  let closed = 0;
+  const waits = new Set(read.items.map((i) => i.key));
+  for (const i of read.items) {
+    if (i.key in state.seen) {
+      state.seen[i.key] = 0;
+      continue;
+    }
+    if (i.early) continue;
+    store2.signal(
+      {
+        source: GITHUB_SOURCE,
+        key: i.key,
+        priority: i.priority,
+        text: [i.title, i.by ? `by ${i.by}` : "", i.url].filter(Boolean).join("\n"),
+        todo: { title: i.title, priority: i.priority }
+      },
+      i.at
+    );
+    state.seen[i.key] = 0;
+    filed++;
+  }
+  for (const key of Object.keys(state.seen)) {
+    if (waits.has(key)) continue;
+    const over = read.over.has(key);
+    if (!over && !read.whole.has(kindOf(key))) continue;
+    const missed = (state.seen[key] ?? 0) + 1;
+    if (!over && missed < GONE_READS) {
+      state.seen[key] = missed;
+      continue;
+    }
+    resolve4(store2, key, "GitHub no longer waits for this.");
+    delete state.seen[key];
+    closed++;
+  }
+  state.last = now;
+  state.error = "";
+  save();
+  return { filed, closed };
+}
+
 // apps/muster-plugin/src/ask-round.ts
-import { readdirSync as readdirSync4, readFileSync as readFileSync7, statSync as statSync4 } from "node:fs";
-import { join as join10 } from "node:path";
+import { readdirSync as readdirSync7, readFileSync as readFileSync9, statSync as statSync4 } from "node:fs";
+import { join as join13 } from "node:path";
 
 // apps/muster-plugin/src/ask-files.ts
-import { randomBytes as randomBytes6 } from "node:crypto";
+import { randomBytes as randomBytes7 } from "node:crypto";
 import {
-  existsSync as existsSync5,
-  mkdirSync as mkdirSync5,
-  readdirSync,
-  readFileSync as readFileSync4,
-  renameSync as renameSync6,
+  existsSync as existsSync8,
+  mkdirSync as mkdirSync6,
+  readdirSync as readdirSync4,
+  readFileSync as readFileSync6,
+  renameSync as renameSync7,
   statSync as statSync2,
-  writeFileSync as writeFileSync4
+  writeFileSync as writeFileSync5
 } from "node:fs";
-import { dirname as dirname5, join as join7 } from "node:path";
+import { dirname as dirname6, join as join10 } from "node:path";
 var INGEST_LOCK_STALE_MS = 2 * 6e4;
 function asksDir(home = musterHome()) {
-  return join7(home, "asks");
+  return join10(home, "asks");
 }
 function writeAtomic(path, text) {
-  const temp = join7(dirname5(path), `.${randomBytes6(6).toString("hex")}.tmp`);
-  writeFileSync4(temp, text, { mode: 384 });
-  renameSync6(temp, path);
+  const temp = join10(dirname6(path), `.${randomBytes7(6).toString("hex")}.tmp`);
+  writeFileSync5(temp, text, { mode: 384 });
+  renameSync7(temp, path);
 }
-var markerPath = (home, sessionId) => join7(asksDir(home), `${sessionId}.live`);
+var markerPath = (home, sessionId) => join10(asksDir(home), `${sessionId}.live`);
 var markerAside = (home, sessionId) => `${markerPath(home, sessionId)}.rm`;
 var RECORD_FILE = /^\d{13}-\d+-[0-9a-f]+\.json$/;
 function spoolPending(home, sessionId) {
   try {
-    return readdirSync(join7(asksDir(home), "spool", sessionId)).some((f) => RECORD_FILE.test(f));
+    return readdirSync4(join10(asksDir(home), "spool", sessionId)).some((f) => RECORD_FILE.test(f));
   } catch {
     return false;
   }
@@ -6153,8 +8039,8 @@ function spoolPending(home, sessionId) {
 var HELD_WINDOW_MS = { before: 1e3, after: 15e3 };
 function stopHeld(home, sessionId, key, at) {
   try {
-    const file = join7(home, "blocks", `${sessionId.replace(/[^\w.-]/g, "_")}.json`);
-    const block = JSON.parse(readFileSync4(file, "utf8"));
+    const file2 = join10(home, "blocks", `${sessionId.replace(/[^\w.-]/g, "_")}.json`);
+    const block = JSON.parse(readFileSync6(file2, "utf8"));
     if (typeof block.stop === "string") return block.stop !== "" && block.stop === key;
     const held = block.at;
     return typeof held === "number" && held >= at - HELD_WINDOW_MS.before && held <= at + HELD_WINDOW_MS.after;
@@ -6164,37 +8050,37 @@ function stopHeld(home, sessionId, key, at) {
 }
 
 // apps/muster-plugin/src/ask-ingest.ts
-import { randomBytes as randomBytes7 } from "node:crypto";
+import { randomBytes as randomBytes8 } from "node:crypto";
 import {
-  existsSync as existsSync7,
-  mkdirSync as mkdirSync7,
-  readdirSync as readdirSync3,
-  readFileSync as readFileSync6,
-  renameSync as renameSync8,
-  rmSync as rmSync3,
+  existsSync as existsSync10,
+  mkdirSync as mkdirSync8,
+  readdirSync as readdirSync6,
+  readFileSync as readFileSync8,
+  renameSync as renameSync9,
+  rmSync as rmSync5,
   unlinkSync,
   utimesSync
 } from "node:fs";
-import { join as join9 } from "node:path";
+import { join as join12 } from "node:path";
 
 // apps/muster-plugin/src/session.ts
 import {
   closeSync as closeSync2,
-  existsSync as existsSync6,
+  existsSync as existsSync9,
   openSync as openSync2,
-  readFileSync as readFileSync5,
+  readFileSync as readFileSync7,
   readSync,
-  mkdirSync as mkdirSync6,
-  readdirSync as readdirSync2,
-  renameSync as renameSync7,
-  rmSync as rmSync2,
+  mkdirSync as mkdirSync7,
+  readdirSync as readdirSync5,
+  renameSync as renameSync8,
+  rmSync as rmSync4,
   statSync as statSync3,
-  writeFileSync as writeFileSync5
+  writeFileSync as writeFileSync6
 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { dirname as dirname6, join as join8 } from "node:path";
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
-var CACHE_PATH = join8(musterHome(), "stop-hook-cache.v1.json");
+import { dirname as dirname7, join as join11 } from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
+var SCAN_CACHE = "stop-hook-cache.v2.json";
+var CACHE_PATH = join11(musterHome(), SCAN_CACHE);
 function joinsInLine(line2) {
   if (!line2.includes("join_room")) return [];
   const entry = JSON.parse(line2);
@@ -6210,8 +8096,10 @@ function joinsInLine(line2) {
     found.push(JSON.parse(payload.arguments));
   }
   if (payload?.type === "custom_tool_call" && typeof payload.input === "string") {
-    for (const call of payload.input.matchAll(/join_room\(\s*\{([^}]*)\}/g)) {
-      found.push({ room_id: field(call[1], "room_id"), agent_id: field(call[1], "agent_id") });
+    const script = payload.input;
+    for (const call of script.matchAll(/join_room\(\s*(?:\{([^}]*)\})?/g)) {
+      const arg = (name) => field(call[1] ?? "", name) ?? field(script, name);
+      found.push({ room_id: arg("room_id"), agent_id: arg("agent_id") });
     }
   }
   if (entry.source === "MODEL" && Array.isArray(entry.tool_calls)) {
@@ -6234,12 +8122,12 @@ function joinsInLine(line2) {
   );
 }
 function field(objectSource, name) {
-  return objectSource.match(new RegExp(`${name}\\s*:\\s*\\\\?["'\`]([^"'\`\\\\]+)`))?.[1];
+  return objectSource.match(new RegExp(`${name}\\s*[:=]\\s*\\\\?["'\`]([^"'\`\\\\]+)`))?.[1];
 }
 function scanTranscript(path, cachePath = CACHE_PATH) {
   let cache = {};
   try {
-    cache = JSON.parse(readFileSync5(cachePath, "utf8"));
+    cache = JSON.parse(readFileSync7(cachePath, "utf8"));
   } catch {
   }
   const size = statSync3(path).size;
@@ -6263,39 +8151,49 @@ function scanTranscript(path, cachePath = CACHE_PATH) {
     offset += end;
     cache[path] = { offset, joins };
     const tmp = `${cachePath}.${process.pid}.tmp`;
-    writeFileSync5(tmp, JSON.stringify(cache), { mode: 384 });
-    renameSync7(tmp, cachePath);
+    writeFileSync6(tmp, JSON.stringify(cache), { mode: 384 });
+    renameSync8(tmp, cachePath);
   }
   return joins;
 }
 function openMemberships(joins, path = dbPath()) {
-  if (!joins.length || !existsSync6(path)) return [];
-  const db = new DatabaseSync3(path, { readOnly: true });
+  if (!joins.length || !existsSync9(path)) return [];
+  const db = new DatabaseSync4(path, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout = 2000;");
     const active = db.prepare(
       `SELECT r.mode, m.last_seen, m.last_poll_at FROM members m JOIN rooms r ON r.id = m.room_id
         WHERE m.room_id = ? AND m.agent_id = ? AND m.active = 1 AND r.status = 'open'`
     );
+    const members = db.prepare("SELECT * FROM members WHERE room_id = ? ORDER BY seq DESC");
     const unread = db.prepare(
-      // whole rows: a database the plugin has not migrated yet has no to_agent
       `SELECT * FROM messages
         WHERE room_id = ? AND sender != ? AND kind != 'system' AND id > ? ORDER BY id`
     );
     const seen = /* @__PURE__ */ new Set();
     const out = [];
     for (const j of [...joins].reverse()) {
-      const key = `${j.room_id}/${j.agent_id}`;
+      const me = findMember(
+        j.agent_id,
+        members.all(j.room_id).map((m) => ({
+          ...m,
+          name: m.name || m.agent_id
+        }))
+      );
+      if (!me) continue;
+      const { agent_id, name } = me;
+      const key = `${j.room_id}/${agent_id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const row = active.get(j.room_id, j.agent_id);
+      const row = active.get(j.room_id, agent_id);
       if (!row) continue;
-      const messages = unread.all(j.room_id, j.agent_id, row.last_seen);
+      const messages = unread.all(j.room_id, agent_id, row.last_seen);
       const routing = { mode: row.mode };
-      const pending = messages.filter((m) => addressedTo(m, j.agent_id, routing)).map(({ id, sender, kind }) => ({ id, sender, kind }));
+      const pending = messages.filter((m) => addressedTo(m, agent_id, routing)).map(({ id, sender: sender2, kind }) => ({ id, sender: reveal(db, sender2), kind }));
       out.push({
         room_id: j.room_id,
-        agent_id: j.agent_id,
+        agent_id,
+        name,
         mode: row.mode,
         pending,
         last_poll_at: row.last_poll_at
@@ -6306,40 +8204,39 @@ function openMemberships(joins, path = dbPath()) {
     db.close();
   }
 }
-var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join8(homedir4(), ".claude");
 
 // apps/muster-plugin/src/ask-ingest.ts
 var SPOOL_MAX_PER_SESSION = 1e3;
 var RECORD_FILE2 = /^\d{13}-\d+-[0-9a-f]+\.json$/;
 var SESSION_DIR = /^[\w.-]{1,128}$/;
-function syncMarker(home, sessionId, readState, opts = {}) {
+function syncMarker(home, sessionId, readState4, opts = {}) {
   const path = markerPath(home, sessionId);
   const aside = markerAside(home, sessionId);
-  const state = readState();
+  const state = readState4();
   if (state.live) {
     writeMarker(home, path, state.epoch);
-    rmSync3(aside, { force: true });
+    rmSync5(aside, { force: true });
     return;
   }
   if (spoolPending(home, sessionId)) return;
   try {
-    renameSync8(path, aside);
+    renameSync9(path, aside);
   } catch {
   }
   opts.aside?.();
-  const again = spoolPending(home, sessionId) ? null : readState();
+  const again = spoolPending(home, sessionId) ? null : readState4();
   if (again?.live) writeMarker(home, path, again.epoch);
-  else if (!again && !existsSync7(path)) {
+  else if (!again && !existsSync10(path)) {
     try {
-      renameSync8(aside, path);
+      renameSync9(aside, path);
     } catch {
-      if (!existsSync7(path)) writeMarker(home, path, state.epoch);
+      if (!existsSync10(path)) writeMarker(home, path, state.epoch);
     }
   }
-  rmSync3(aside, { force: true });
+  rmSync5(aside, { force: true });
 }
 function writeMarker(home, path, epoch) {
-  mkdirSync7(asksDir(home), { recursive: true, mode: 448 });
+  mkdirSync8(asksDir(home), { recursive: true, mode: 448 });
   writeAtomic(path, String(epoch));
 }
 function healMarkers(home, store2) {
@@ -6351,7 +8248,7 @@ function healMarkers(home, store2) {
     const want = String(store2.askMarkerState(sid).epoch);
     let have;
     try {
-      have = readFileSync6(path, "utf8").trim();
+      have = readFileSync8(path, "utf8").trim();
     } catch {
       have = void 0;
     }
@@ -6367,14 +8264,14 @@ function healMarkers(home, store2) {
   }
   for (const sid of others) {
     syncMarker(home, sid, () => store2.askMarkerState(sid));
-    if (!existsSync7(markerPath(home, sid))) removed.push(sid);
+    if (!existsSync10(markerPath(home, sid))) removed.push(sid);
   }
   return { written, removed };
 }
-var hintPath = (home) => join9(asksDir(home), "ingest.lock");
+var hintPath = (home) => join12(asksDir(home), "ingest.lock");
 function hint(home) {
   try {
-    mkdirSync7(hintPath(home), { mode: 448 });
+    mkdirSync8(hintPath(home), { mode: 448 });
   } catch {
   }
   try {
@@ -6387,13 +8284,13 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 function withAsksLock(home, store2, fn, opts = {}) {
-  const owner = `${process.pid}-${randomBytes7(6).toString("hex")}`;
+  const owner = `${process.pid}-${randomBytes8(6).toString("hex")}`;
   const deadline = Date.now() + (opts.waitMs ?? 0);
   while (!store2.askLockTake(owner, process.pid, Date.now())) {
     if (Date.now() >= deadline) return { busy: true };
     sleepSync(50);
   }
-  mkdirSync7(asksDir(home), { recursive: true, mode: 448 });
+  mkdirSync8(asksDir(home), { recursive: true, mode: 448 });
   hint(home);
   const lock = {
     owner,
@@ -6405,11 +8302,11 @@ function withAsksLock(home, store2, fn, opts = {}) {
   try {
     return { busy: false, value: fn(lock) };
   } finally {
-    rmSync3(hintPath(home), { recursive: true, force: true });
+    rmSync5(hintPath(home), { recursive: true, force: true });
     try {
       store2.askLockRelease(owner);
     } catch (err) {
-      log({ event: "ask-ingest", release: kindOf(err) }, home);
+      log({ event: "ask-ingest", release: kindOf2(err) }, home);
     }
   }
 }
@@ -6421,17 +8318,14 @@ function defaultLookup(home, dbFile) {
     const hit = cache.get(record.session_id);
     if (hit) return hit;
     const path = record.transcript_path;
-    const transcript = Boolean(path) && existsSync7(path);
+    const transcript = Boolean(path) && existsSync10(path);
     let member = null;
     if (transcript) {
       try {
-        const found2 = openMemberships(
-          scanTranscript(path, join9(home, "stop-hook-cache.v1.json")),
-          dbFile
-        )[0];
+        const found2 = openMemberships(scanTranscript(path, join12(home, SCAN_CACHE)), dbFile)[0];
         if (found2) member = { agent: found2.agent_id, room_id: found2.room_id };
       } catch (err) {
-        log({ event: "ask-ingest", lookup: kindOf(err) }, home);
+        log({ event: "ask-ingest", lookup: kindOf2(err) }, home);
       }
     }
     const found = { member, transcript };
@@ -6439,7 +8333,7 @@ function defaultLookup(home, dbFile) {
     return found;
   };
 }
-function kindOf(err) {
+function kindOf2(err) {
   const e = err;
   return String(e?.code ?? e?.name ?? "Error");
 }
@@ -6454,7 +8348,7 @@ function overflow(dir, files, max) {
   for (const f of files) {
     if (!excess) break;
     try {
-      if (JSON.parse(readFileSync6(join9(dir, f), "utf8")).event !== "Stop")
+      if (JSON.parse(readFileSync8(join12(dir, f), "utf8")).event !== "Stop")
         continue;
     } catch {
       continue;
@@ -6468,40 +8362,40 @@ function overflow(dir, files, max) {
     gone.add(f);
     excess--;
   }
-  for (const f of gone) rmSync3(join9(dir, f), { force: true });
+  for (const f of gone) rmSync5(join12(dir, f), { force: true });
   return { kept: files.filter((f) => !gone.has(f)), dropped: gone.size };
 }
 function listDir(dir) {
   try {
-    return readdirSync3(dir);
+    return readdirSync6(dir);
   } catch {
     return [];
   }
 }
 function drain(home, store2, lock, opts, result) {
-  const spool = join9(asksDir(home), "spool");
-  const lookup = opts.lookup ?? defaultLookup(home, join9(home, "rooms.db"));
+  const spool = join12(asksDir(home), "spool");
+  const lookup = opts.lookup ?? defaultLookup(home, join12(home, "rooms.db"));
   const touched = /* @__PURE__ */ new Set();
   for (const sid of listDir(spool).sort()) {
     if (!SESSION_DIR.test(sid)) continue;
-    const dir = join9(spool, sid);
+    const dir = join12(spool, sid);
     const all = listDir(dir).filter((f) => RECORD_FILE2.test(f)).sort();
     const { kept, dropped } = overflow(dir, all, opts.maxPerSession ?? SPOOL_MAX_PER_SESSION);
     if (dropped) {
       result.overflow += dropped;
       log({ event: "ask-ingest", session: sid.slice(0, 8), overflow: dropped }, home);
     }
-    for (const file of kept) {
-      const path = join9(dir, file);
+    for (const file2 of kept) {
+      const path = join12(dir, file2);
       let record;
       try {
-        record = JSON.parse(readFileSync6(path, "utf8"));
+        record = JSON.parse(readFileSync8(path, "utf8"));
       } catch (err) {
         if (err.code === "ENOENT") continue;
         record = void 0;
       }
       if (!isRecord(record, sid)) {
-        rmSync3(path, { force: true });
+        rmSync5(path, { force: true });
         result.broken++;
         log({ event: "ask-ingest", session: sid.slice(0, 8), broken: 1 }, home);
         continue;
@@ -6517,7 +8411,7 @@ function drain(home, store2, lock, opts, result) {
       } catch (err) {
         if (err instanceof AskLockLost) throw new LockGone();
         result.failed++;
-        log({ event: "ask-ingest", session: sid.slice(0, 8), error: kindOf(err) }, home);
+        log({ event: "ask-ingest", session: sid.slice(0, 8), error: kindOf2(err) }, home);
         break;
       }
       try {
@@ -6532,18 +8426,18 @@ function drain(home, store2, lock, opts, result) {
     try {
       syncMarker(home, sid, () => store2.askMarkerState(sid));
     } catch (err) {
-      log({ event: "ask-ingest", session: sid.slice(0, 8), marker: kindOf(err) }, home);
+      log({ event: "ask-ingest", session: sid.slice(0, 8), marker: kindOf2(err) }, home);
     }
   }
 }
 var spoolEmpty = (home) => {
-  const spool = join9(asksDir(home), "spool");
-  return listDir(spool).every((sid) => !listDir(join9(spool, sid)).some((f) => RECORD_FILE2.test(f)));
+  const spool = join12(asksDir(home), "spool");
+  return listDir(spool).every((sid) => !listDir(join12(spool, sid)).some((f) => RECORD_FILE2.test(f)));
 };
 function pendingCount(home) {
-  const spool = join9(asksDir(home), "spool");
+  const spool = join12(asksDir(home), "spool");
   return listDir(spool).reduce(
-    (n2, sid) => n2 + listDir(join9(spool, sid)).filter((f) => RECORD_FILE2.test(f)).length,
+    (n2, sid) => n2 + listDir(join12(spool, sid)).filter((f) => RECORD_FILE2.test(f)).length,
     0
   );
 }
@@ -6561,7 +8455,7 @@ function drainHeld(home, store2, lock, opts, result) {
     try {
       store2.pruneAsks();
     } catch (err) {
-      log({ event: "ask-ingest", prune: kindOf(err) }, home);
+      log({ event: "ask-ingest", prune: kindOf2(err) }, home);
     }
     if (result.failed > failedBefore || spoolEmpty(home)) return;
   }
@@ -6577,8 +8471,8 @@ function ingestSpool(opts = {}) {
     broken: 0,
     overflow: 0
   };
-  mkdirSync7(asksDir(home), { recursive: true, mode: 448 });
-  const store2 = opts.store ?? new RoomStore(join9(home, "rooms.db"));
+  mkdirSync8(asksDir(home), { recursive: true, mode: 448 });
+  const store2 = opts.store ?? new RoomStore(join12(home, "rooms.db"));
   if (opts.lock) {
     drainHeld(home, store2, opts.lock, opts, result);
     return result;
@@ -6590,7 +8484,7 @@ function ingestSpool(opts = {}) {
       held = withAsksLock(home, store2, (lock) => drainHeld(home, store2, lock, opts, result));
     } catch (err) {
       result.failed += pendingCount(home);
-      log({ event: "ask-ingest", error: kindOf(err) }, home);
+      log({ event: "ask-ingest", error: kindOf2(err) }, home);
       break;
     }
     if (held.busy) {
@@ -6615,7 +8509,7 @@ var STALE_MS = 24 * 36e5;
 function modState(home, sessionId) {
   try {
     const parsed = JSON.parse(
-      readFileSync7(join10(home, "mod", `${sessionId}.json`), "utf8")
+      readFileSync9(join13(home, "mod", `${sessionId}.json`), "utf8")
     );
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
@@ -6650,13 +8544,13 @@ function pidAlive2(pid) {
 function claudeSessionAlive(sessionId, dir = claudeDir()) {
   let names;
   try {
-    names = readdirSync4(join10(dir, "sessions")).filter((n2) => n2.endsWith(".json"));
+    names = readdirSync7(join13(dir, "sessions")).filter((n2) => n2.endsWith(".json"));
   } catch {
     return false;
   }
   return names.some((name) => {
     try {
-      const s = JSON.parse(readFileSync7(join10(dir, "sessions", name), "utf8"));
+      const s = JSON.parse(readFileSync9(join13(dir, "sessions", name), "utf8"));
       return s.sessionId === sessionId && pidAlive2(s.pid);
     } catch {
       return false;
@@ -6705,7 +8599,7 @@ function asksRound(store2, opts = {}) {
         for (const s of store2.askLiveSessionsSeen()) {
           let last = s.last;
           try {
-            last = Math.max(last, statSync4(join10(home, "state", s.session_id)).mtimeMs);
+            last = Math.max(last, statSync4(join13(home, "state", s.session_id)).mtimeMs);
           } catch {
           }
           if (now - last <= STALE_MS || alive(s.session_id, s.client)) continue;
@@ -6730,18 +8624,18 @@ function asksRound(store2, opts = {}) {
 import {
   appendFileSync as appendFileSync2,
   closeSync as closeSync3,
-  existsSync as existsSync8,
+  existsSync as existsSync11,
   fstatSync,
-  mkdirSync as mkdirSync8,
+  mkdirSync as mkdirSync9,
   openSync as openSync3,
-  readdirSync as readdirSync5,
-  readFileSync as readFileSync8,
+  readdirSync as readdirSync8,
+  readFileSync as readFileSync10,
   readSync as readSync2,
-  renameSync as renameSync9,
+  renameSync as renameSync10,
   statSync as statSync5,
   unlinkSync as unlinkSync2
 } from "node:fs";
-import { join as join11 } from "node:path";
+import { join as join14 } from "node:path";
 var REASON_MAX = 200;
 var WHY_MAX = 300;
 var TAIL_BYTES = 256 * 1024;
@@ -6822,33 +8716,33 @@ function callsInTranscript(path) {
 var SESSION_ID = /^[0-9a-fA-F-]{36}$/;
 var MARK_TTL_MS = 6 * 60 * 60 * 1e3;
 var SUBAGENT_FILES = 8;
-var markerFile = (home, sessionId) => join11(home, "blocked", `${sessionId}.live`);
+var markerFile = (home, sessionId) => join14(home, "blocked", `${sessionId}.live`);
 var FIELDS = 6;
 var markLine = (m) => `${[m.call, m.message, m.file, m.key, m.source, String(m.at)].join("	")}
 `;
 function parseMarks(text) {
-  return text.split("\n").map((l) => l.split("	")).filter((f) => f.length === FIELDS && f[0] && f[3]).map(([call, message, file, key, source, at]) => ({
+  return text.split("\n").map((l) => l.split("	")).filter((f) => f.length === FIELDS && f[0] && f[3]).map(([call, message, file2, key, source, at]) => ({
     call,
     message,
-    file,
+    file: file2,
     key,
     source,
     at: Number(at) || 0
   }));
 }
 function transcriptsOf(transcript) {
-  const dir = join11(transcript.replace(/\.jsonl$/, ""), "subagents");
+  const dir = join14(transcript.replace(/\.jsonl$/, ""), "subagents");
   let subagents = [];
   try {
-    subagents = readdirSync5(dir).filter((f) => f.endsWith(".jsonl")).map((f) => join11(dir, f)).map((f) => ({ f, t: statSync5(f).mtimeMs })).sort((a, b) => b.t - a.t).slice(0, SUBAGENT_FILES).map((x) => x.f);
+    subagents = readdirSync8(dir).filter((f) => f.endsWith(".jsonl")).map((f) => join14(dir, f)).map((f) => ({ f, t: statSync5(f).mtimeMs })).sort((a, b) => b.t - a.t).slice(0, SUBAGENT_FILES).map((x) => x.f);
   } catch {
   }
   return [transcript, ...subagents];
 }
 function findCall(transcript, call, read) {
-  for (const file of transcriptsOf(transcript)) {
-    const calls = read(file);
-    if (calls.has(call)) return { file, calls };
+  for (const file2 of transcriptsOf(transcript)) {
+    const calls = read(file2);
+    if (calls.has(call)) return { file: file2, calls };
   }
   return void 0;
 }
@@ -6867,7 +8761,7 @@ function markBlocked(sessionId, transcript, mark, home = musterHome(), now = Dat
     file: found?.file ?? "",
     at: now
   };
-  mkdirSync8(join11(home, "blocked"), { recursive: true, mode: 448 });
+  mkdirSync9(join14(home, "blocked"), { recursive: true, mode: 448 });
   appendFileSync2(markerFile(home, sessionId), markLine(note), { mode: 384 });
 }
 function resolveWentOn(input, opts = {}) {
@@ -6879,36 +8773,36 @@ function resolveWentOn(input, opts = {}) {
   const live = markerFile(opts.home ?? musterHome(), sessionId);
   const claimed = `${live}.${process.pid}`;
   try {
-    renameSync9(live, claimed);
+    renameSync10(live, claimed);
   } catch {
     return 0;
   }
   const now = opts.now ?? Date.now();
-  const marks = parseMarks(readFileSync8(claimed, "utf8")).filter((m) => now - m.at < MARK_TTL_MS);
+  const marks = parseMarks(readFileSync10(claimed, "utf8")).filter((m) => now - m.at < MARK_TTL_MS);
   const cache = /* @__PURE__ */ new Map();
-  const read = (file) => {
-    if (!cache.has(file)) {
+  const read = (file2) => {
+    if (!cache.has(file2)) {
       let calls = /* @__PURE__ */ new Map();
       try {
-        calls = callsInTranscript(file);
+        calls = callsInTranscript(file2);
       } catch {
       }
-      cache.set(file, calls);
+      cache.set(file2, calls);
     }
-    return cache.get(file);
+    return cache.get(file2);
   };
   const over = (m) => {
-    let { file, message } = m;
-    if (!file && typeof transcript === "string" && transcript) {
+    let { file: file2, message } = m;
+    if (!file2 && typeof transcript === "string" && transcript) {
       const found = findCall(transcript, m.call, read);
       if (!found) return false;
-      file = found.file;
+      file2 = found.file;
       message = found.calls.get(m.call).message;
-      m.file = file;
+      m.file = file2;
       m.message = message;
     }
-    if (!file) return false;
-    const calls = read(file);
+    if (!file2) return false;
+    const calls = read(file2);
     const at = calls.get(ran);
     if (!at || !at.message) return false;
     const denied = calls.get(m.call);
@@ -6937,11 +8831,11 @@ function resolveEnded(input, opts = {}) {
   const live = markerFile(opts.home ?? musterHome(), sessionId);
   const claimed = `${live}.${process.pid}`;
   try {
-    renameSync9(live, claimed);
+    renameSync10(live, claimed);
   } catch {
     return 0;
   }
-  const keys = new Map(parseMarks(readFileSync8(claimed, "utf8")).map((m) => [m.key, m]));
+  const keys = new Map(parseMarks(readFileSync10(claimed, "utf8")).map((m) => [m.key, m]));
   if (keys.size) {
     const store2 = opts.store ?? new RoomStore();
     for (const m of keys.values())
@@ -6953,11 +8847,11 @@ function resolveEnded(input, opts = {}) {
 var IDLE_MS = 24 * 60 * 60 * 1e3;
 function lastWritten(transcript) {
   let newest;
-  for (const file of transcriptsOf(transcript)) {
+  for (const file2 of transcriptsOf(transcript)) {
     try {
-      newest = Math.max(newest ?? 0, statSync5(file).mtimeMs);
+      newest = Math.max(newest ?? 0, statSync5(file2).mtimeMs);
     } catch {
-      if (file === transcript) return void 0;
+      if (file2 === transcript) return void 0;
     }
   }
   return newest;
@@ -7012,11 +8906,11 @@ function roomOpen(store2, roomId2) {
     return false;
   }
 }
-function kindOf2(err) {
+function kindOf3(err) {
   const e = err;
   return String(e?.code ?? e?.name ?? "Error");
 }
-var failure = (what, err) => `${what}:${kindOf2(err)}`;
+var failure = (what, err) => `${what}:${kindOf3(err)}`;
 function recordDenial(input, opts = {}) {
   const env = opts.env ?? process.env;
   const store2 = opts.store ?? new RoomStore();
@@ -7027,10 +8921,10 @@ function recordDenial(input, opts = {}) {
   if (typeof toolName !== "string" || !toolName) throw new Error("no tool_name");
   if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput))
     throw new Error("no tool_input object");
-  const reason = String(input.reason ?? "");
+  const reason2 = String(input.reason ?? "");
   const degraded = [];
   const given = input.transcript_path;
-  const transcript = typeof given === "string" && given && existsSync8(given) ? given : void 0;
+  const transcript = typeof given === "string" && given && existsSync11(given) ? given : void 0;
   let room;
   if (transcript) {
     try {
@@ -7052,7 +8946,7 @@ function recordDenial(input, opts = {}) {
       degraded.push(failure("why", err));
     }
   }
-  const noVerdict = /could not evaluate/i.test(reason);
+  const noVerdict = /could not evaluate/i.test(reason2);
   const cwd = input.cwd ?? "";
   const signal = store2.signal({
     source: `blocked:${agent}`,
@@ -7060,7 +8954,7 @@ function recordDenial(input, opts = {}) {
     key: blockedKey(sessionId, toolName, toolInput),
     priority: noVerdict ? "info" : "now",
     room_id: room?.room_id,
-    text: `${toolName} blocked: ${textSummary(toolName, toolInput)} (${cap(reason, REASON_MAX)})`,
+    text: `${toolName} blocked: ${textSummary(toolName, toolInput)} (${cap(reason2, REASON_MAX)})`,
     // gated (phase-2 plan, choice 0): a todo of its own at once, so Allow is there before any sorting
     todo: {
       title: cap(`${toolName} blocked: ${textSummary(toolName, toolInput)}`, 200),
@@ -7077,7 +8971,7 @@ function recordDenial(input, opts = {}) {
       // of the whole input, which tool_input may no longer be: a one-shot Allow matches the retry by it
       input_hash: inputHash(toolName, toolInput),
       tool_use_id: input.tool_use_id ?? "",
-      reason,
+      reason: reason2,
       agent,
       permission_mode: input.permission_mode ?? "",
       ...noVerdict ? { retryable: false } : {},
@@ -7100,9 +8994,9 @@ function main() {
   let input = {};
   try {
     try {
-      input = JSON.parse(readFileSync8(0, "utf8") || "{}");
+      input = JSON.parse(readFileSync10(0, "utf8") || "{}");
     } catch (err) {
-      log({ event: "PermissionDenied", error: kindOf2(err) });
+      log({ event: "PermissionDenied", error: kindOf3(err) });
       return;
     }
     if (grokRuns(input)) return;
@@ -7135,16 +9029,16 @@ function main() {
     });
   }
 }
-if (isEntry(import.meta.url)) main();
+if (isEntry(import.meta.url, "blocked-hook")) main();
 
 // apps/muster-plugin/src/sort-pass.ts
-import { existsSync as existsSync9 } from "node:fs";
+import { existsSync as existsSync12 } from "node:fs";
 import { homedir as homedir5 } from "node:os";
-import { join as join12 } from "node:path";
+import { join as join15 } from "node:path";
 
 // apps/muster-plugin/src/claude-runner.ts
-import { execFile } from "node:child_process";
-import { mkdirSync as mkdirSync9 } from "node:fs";
+import { execFile as execFile2 } from "node:child_process";
+import { mkdirSync as mkdirSync10 } from "node:fs";
 var ClaudeRunError = class extends Error {
   kind;
   /** What the failed turn cost, when its output said (it counts against the day's cap). */
@@ -7178,10 +9072,10 @@ function claudeArgs(r) {
   ];
 }
 function runClaude(r) {
-  mkdirSync9(r.cwd, { recursive: true, mode: 448 });
+  mkdirSync10(r.cwd, { recursive: true, mode: 448 });
   tighten(r.cwd, 448);
-  return new Promise((resolve4, reject) => {
-    execFile(
+  return new Promise((resolve6, reject) => {
+    execFile2(
       r.bin,
       claudeArgs(r),
       { cwd: r.cwd, timeout: r.timeoutMs, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 },
@@ -7231,7 +9125,7 @@ function runClaude(r) {
           reject(new ClaudeRunError("output", "claude printed no JSON result.", cost));
           return;
         }
-        resolve4({ result: out.result, costUsd: cost });
+        resolve6({ result: out.result, costUsd: cost });
       }
     );
   });
@@ -7362,7 +9256,7 @@ function lastError(meta2) {
 var PROMPT_TODOS = 100;
 var PROMPT_SIGNALS = 50;
 var MAX_OPS = 50;
-var TITLE_MAX = 200;
+var TITLE_MAX3 = 200;
 var FINDINGS_MAX = 2e3;
 var SHOWN_TEXT = 1e3;
 var SHOWN_FINDINGS = 500;
@@ -7511,7 +9405,7 @@ function check(text, seen) {
   };
   const title = (v) => {
     const t = typeof v === "string" ? v.trim() : "";
-    if (!t || t.length > TITLE_MAX) refuse(`A title must be 1 to ${TITLE_MAX} characters.`);
+    if (!t || t.length > TITLE_MAX3) refuse(`A title must be 1 to ${TITLE_MAX3} characters.`);
     return t;
   };
   const findings = (v) => {
@@ -7611,8 +9505,8 @@ var FAILING_RAISED = "sort_failing_raised";
 var LAST = "sort_last";
 function claudeBin(env = process.env) {
   if (env.MUSTER_CLAUDE_BIN) return env.MUSTER_CLAUDE_BIN;
-  const local = join12(homedir5(), ".local", "bin", "claude");
-  return existsSync9(local) ? local : "claude";
+  const local = join15(homedir5(), ".local", "bin", "claude");
+  return existsSync12(local) ? local : "claude";
 }
 var meta = (store2) => ({
   metaGet: (k) => store2.metaGet(k),
@@ -7659,11 +9553,11 @@ async function sortRound(store2, opts) {
   try {
     answer = await (opts.run ?? runClaude)({
       bin: opts.bin ?? claudeBin(),
-      prompt: prompt.text,
+      prompt: store2.reveal(prompt.text),
       model: settings.model,
       budgetUsd: turnBudget(m, now),
       timeoutMs: SORT_TIMEOUT_MS,
-      cwd: join12(store2.home, "sort")
+      cwd: join15(store2.home, "sort")
     });
   } catch (err) {
     addSpend(m, now, err instanceof ClaudeRunError ? err.costUsd : 0);
@@ -7772,6 +9666,23 @@ async function round(store2, opts) {
     log({ event: "inbox-tick", error: err.message });
   }
   try {
+    store2.syncNames();
+  } catch (err) {
+    log({ event: "inbox-tick", error: err.message });
+  }
+  try {
+    store2.resources.round();
+  } catch (err) {
+    log({ event: "inbox-tick", step: "resources", error: err.message }, store2.home);
+  }
+  try {
+    const { closed, dropped } = store2.tidyLedger();
+    if (closed || dropped)
+      log({ event: "inbox-tick", step: "ledger", closed, dropped }, store2.home);
+  } catch (err) {
+    log({ event: "inbox-tick", step: "ledger", error: err.message }, store2.home);
+  }
+  try {
     const swept = sweepStaleBlocks(store2, { now });
     if (swept) log({ event: "inbox-tick", step: "blocks", resolved: swept }, store2.home);
   } catch (err) {
@@ -7782,12 +9693,44 @@ async function round(store2, opts) {
   } catch (err) {
     log({ event: "inbox-tick", step: "asks", error: err.name }, store2.home);
   }
-  return sortRound(store2, { now, force: opts.force, ...opts.sort });
+  let github;
+  try {
+    github = await githubRound(store2, { now, force: opts.force, ...opts.github });
+  } catch (err) {
+    github = { error: err.message };
+  }
+  if (github && "error" in github)
+    log({ event: "inbox-tick", step: "github", error: github.error }, store2.home);
+  let google;
+  try {
+    google = await googleRound(store2, { now, force: opts.force, ...opts.google });
+  } catch (err) {
+    google = { filed: 0, closed: 0, errors: [err.message] };
+  }
+  for (const error of google?.errors ?? [])
+    log({ event: "inbox-tick", step: "google", error }, store2.home);
+  let slack;
+  try {
+    slack = await slackRound(store2, { now, force: opts.force, ...opts.slack });
+  } catch (err) {
+    slack = { filed: 0, closed: 0, errors: [err.message] };
+  }
+  for (const error of slack?.errors ?? [])
+    log({ event: "inbox-tick", step: "slack", error }, store2.home);
+  const sorted = await sortRound(store2, { now, force: opts.force, ...opts.sort });
+  return {
+    ...sorted,
+    ...github ? { github } : {},
+    ...google ? { google } : {},
+    ...slack ? { slack } : {}
+  };
 }
 var plural2 = (n2, one, many = `${one}s`) => `${n2} ${n2 === 1 ? one : many}`;
 function formatTick(res, now = Date.now()) {
   if (!("sorted" in res)) return "busy: another tick is running";
-  const opened = res.opened ? `; ${plural2(res.opened, "ask")} got a todo of its own` : "";
+  const said = (name, r) => r ? `; ${name}: ${r.filed} new, ${r.closed} closed` + (r.errors.length ? `; not read: ${r.errors.join("; ")}` : "") : "";
+  const read = (!res.github ? "" : "error" in res.github ? `; GitHub not read: ${res.github.error}` : `; GitHub: ${res.github.filed} new, ${res.github.closed} closed`) + said("Google", res.google) + said("Slack", res.slack);
+  const opened = (res.opened ? `; ${plural2(res.opened, "ask")} got a todo of its own` : "") + read;
   if (res.sorted) {
     const a = res.applied;
     const did = [
@@ -7848,43 +9791,43 @@ function asksFinishedMessage(todoId2, ledgerIds) {
 }
 
 // apps/muster-plugin/src/answer-delivery.ts
-import { dirname as dirname7 } from "node:path";
+import { dirname as dirname8 } from "node:path";
 
 // apps/muster-plugin/src/inbox.ts
-import { randomBytes as randomBytes8 } from "node:crypto";
+import { randomBytes as randomBytes9 } from "node:crypto";
 import {
-  existsSync as existsSync10,
-  mkdirSync as mkdirSync10,
-  readFileSync as readFileSync9,
-  readdirSync as readdirSync6,
-  renameSync as renameSync10,
-  rmSync as rmSync4,
+  existsSync as existsSync13,
+  mkdirSync as mkdirSync11,
+  readFileSync as readFileSync11,
+  readdirSync as readdirSync9,
+  renameSync as renameSync11,
+  rmSync as rmSync6,
   statSync as statSync6,
-  writeFileSync as writeFileSync6
+  writeFileSync as writeFileSync7
 } from "node:fs";
-import { join as join13 } from "node:path";
+import { join as join16 } from "node:path";
 var MOD_ALIVE_MS = 9e4;
 var SESSION_ID2 = /^[0-9a-f-]{36}$/i;
 function modAlive(home, session) {
   if (!SESSION_ID2.test(session)) return false;
   try {
-    return Date.now() - statSync6(join13(home, "mod", `${session}.json`)).mtimeMs < MOD_ALIVE_MS;
+    return Date.now() - statSync6(join16(home, "mod", `${session}.json`)).mtimeMs < MOD_ALIVE_MS;
   } catch {
     return false;
   }
 }
 function queueInbox(home, session, text) {
   if (!SESSION_ID2.test(session)) throw new Error(`not a session id: ${session}`);
-  const dir = join13(home, "inbox", session);
-  mkdirSync10(dir, { recursive: true, mode: 448 });
-  const name = `${Date.now()}-${randomBytes8(3).toString("hex")}.txt`;
-  writeFileSync6(join13(dir, `.${name}.tmp`), text.trim(), { mode: 384 });
-  renameSync10(join13(dir, `.${name}.tmp`), join13(dir, name));
+  const dir = join16(home, "inbox", session);
+  mkdirSync11(dir, { recursive: true, mode: 448 });
+  const name = `${Date.now()}-${randomBytes9(3).toString("hex")}.txt`;
+  writeFileSync7(join16(dir, `.${name}.tmp`), text.trim(), { mode: 384 });
+  renameSync11(join16(dir, `.${name}.tmp`), join16(dir, name));
 }
 
 // apps/muster-plugin/src/answer-delivery.ts
 var SESSION_ID3 = /^[0-9a-f-]{36}$/i;
-function realDeps(home = dirname7(dbPath())) {
+function realDeps(home = dirname8(dbPath())) {
   return {
     modAlive: (sid) => modAlive(home, sid),
     queue: (sid, text) => queueInbox(home, sid, text)
@@ -7896,6 +9839,7 @@ function answerText(id, text) {
 ${text}`;
 }
 function askerIn(store2, roomId2, agent, over = {}) {
+  if (roomId2 && agent) agent = store2.agentId(roomId2, agent);
   const m = roomId2 && agent ? store2.members(roomId2).find((x) => x.agent_id === agent) : void 0;
   return {
     agent,
@@ -7964,7 +9908,7 @@ function deliverAnswers(store2, list, deps = realDeps()) {
         line: `told ${who2}: VS Code starts a turn in Codex session ${sid} once it is idle (pending, delivery ${id})`
       };
     try {
-      deps.queue(sid, answer.text);
+      deps.queue(sid, store2.reveal(answer.text));
     } catch (err) {
       const failed = store2.answerReport(id, "failed", err.message);
       return { answer: failed, message, line: paste(who2, sid, input.text, id) };
@@ -7982,9 +9926,9 @@ function deliverAnswer(store2, input, deps = realDeps()) {
 
 // apps/muster-plugin/src/launchd.ts
 import { spawnSync as spawnSync2 } from "node:child_process";
-import { existsSync as existsSync11, mkdirSync as mkdirSync11, readFileSync as readFileSync10, realpathSync as realpathSync4, rmSync as rmSync5, writeFileSync as writeFileSync7 } from "node:fs";
+import { existsSync as existsSync14, mkdirSync as mkdirSync12, readFileSync as readFileSync12, realpathSync as realpathSync4, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "node:fs";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname8, join as join14 } from "node:path";
+import { dirname as dirname9, join as join17 } from "node:path";
 var LABEL = "com.spheretech.muster.inbox";
 var DEFAULT_INTERVAL_SEC = 600;
 var TIMER_ACTIONS = ["install", "remove", "status"];
@@ -7993,8 +9937,8 @@ var BOOTOUT_POLLS = 10;
 var BOOTOUT_POLL_MS = 200;
 var xml = (text) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 var unxml = (text) => text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
-var logPath = (home, musterHome2) => join14(musterHome2 ?? join14(home, ".muster"), "inbox-tick.log");
-var plistPath = (home) => join14(home, "Library", "LaunchAgents", `${LABEL}.plist`);
+var logPath = (home, musterHome2) => join17(musterHome2 ?? join17(home, ".muster"), "inbox-tick.log");
+var plistPath = (home) => join17(home, "Library", "LaunchAgents", `${LABEL}.plist`);
 function checkInterval(sec, raw = String(sec)) {
   if (!Number.isInteger(sec) || sec < 60)
     throw new Error(`The interval takes whole seconds, at least 60, not "${raw}".`);
@@ -8037,7 +9981,7 @@ function realSystem() {
     home: homedir6(),
     uid: process.getuid?.() ?? 0,
     platform: process.platform,
-    exists: existsSync11,
+    exists: existsSync14,
     realpath: (p) => {
       try {
         return realpathSync4(p);
@@ -8045,10 +9989,10 @@ function realSystem() {
         return p;
       }
     },
-    read: (p) => readFileSync10(p, "utf8"),
-    write: (p, text) => writeFileSync7(p, text),
-    mkdir: (p) => mkdirSync11(p, { recursive: true }),
-    remove: (p) => rmSync5(p, { force: true }),
+    read: (p) => readFileSync12(p, "utf8"),
+    write: (p, text) => writeFileSync8(p, text),
+    mkdir: (p) => mkdirSync12(p, { recursive: true }),
+    remove: (p) => rmSync7(p, { force: true }),
     // the CLI command is synchronous; a short blocking wait is fine there
     sleep: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
     launchctl: (args) => {
@@ -8060,7 +10004,7 @@ function realSystem() {
 }
 var sh = (word) => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
 function fleeting(cli, home) {
-  return cli.includes("/plugins/cache/") || cli.startsWith(join14(home, ".vscode", "extensions") + "/") || cli.includes("/.worktrees/");
+  return cli.includes("/plugins/cache/") || cli.startsWith(join17(home, ".vscode", "extensions") + "/") || cli.includes("/.worktrees/");
 }
 function timer(action, opts, sys) {
   if (sys.platform !== "darwin")
@@ -8113,8 +10057,8 @@ function timer(action, opts, sys) {
       if (!sys.exists(opts.cliPath))
         throw new Error(`The CLI ${opts.cliPath} does not exist; pass --cli <path>.`);
       const out = [...warning];
-      sys.mkdir(dirname8(plist));
-      sys.mkdir(dirname8(log2));
+      sys.mkdir(dirname9(plist));
+      sys.mkdir(dirname9(log2));
       if (loaded()) {
         out.push(run2(bootout));
         let gone = false;
@@ -8191,6 +10135,8 @@ var USAGE = `muster: rooms where AI agents collaborate
   ledger <room> reply L<n> <text>  answer an item as HUMAN; the answer goes to the agent and closes the item
   search <query> [--room <room>] [--last N] [--json]   messages and ledger items that match every word, the best
                             first (20, or N); case and Turkish accents do not matter
+  names                     give the agents the names of their Claude sessions (/rename); the Inbox timer and an
+                            agent's turn end do it too
   usage [room] [--days N] [--json]   what Muster handed each agent in the last 7 days (or N): calls, characters
                             and ~tokens (characters / 4, an estimate) per day and tool; left out, every room
   say   <room> <message>    post as HUMAN (out of turn; agents see it next poll)
@@ -8207,7 +10153,7 @@ var USAGE = `muster: rooms where AI agents collaborate
                             reopen (a done todo, not a merged one; these four take no text), note -- <text> (adds
                             to the findings),
                             approve or reject [-- <note>] (every unfinished ledger ask of the todo, as ledger done
-                            or drop; the note goes under each verdict), reply -- <text> (to the agent that asked),
+                            or drop; the note goes under each verdict), reply -- <text> (to the agent that asked; done, when all of it is that agent's),
                             delegate --to <member> [-- <text>] (posts the todo to that member of its room),
                             allow [--always] [--signal S<n>] (a blocked call, shown in full: its session may
                             make that exact call once more, within 30 minutes, and no file is written; --always
@@ -8225,6 +10171,24 @@ var USAGE = `muster: rooms where AI agents collaborate
                             agent sessions)
   inbox config codex-permission-owner [notify|blocked]   whether a Codex permission dialog stays in its terminal
                             (notify, the default) or the Inbox holds it (blocked); prints or sets it, as above
+  inbox config github [on|off]   the GitHub reader (off by default): review requests, changes requested and failing
+                            checks on your pull requests, needs-human issues and failing default branches become
+                            todos that close when GitHub no longer waits; read-only, through gh's login, and never
+                            sent to the sorting pass; off closes its todos (the owner's, as above)
+  inbox google [--json]     the Google accounts whose Gmail and Chat the Inbox reads (none by default), and their state
+  inbox google add <email> [--app FILE]   signs an account in, in the browser, with permission to read only: mail
+                            headers and previews, and Chat. Unread mail from people, important automatic mail, and
+                            unread direct messages and mentions become todos that close once answered or read; no
+                            agent tool shows them and the sorting pass never gets them. FILE holds the Google app to
+                            use, the first time only (the owner's, as above)
+  inbox google remove <email>   forgets the sign-in and closes its todos (the owner's, as above)
+  inbox slack [--json]      the Slack workspaces the Inbox reads (none by default), and their state
+  inbox slack add           connects a workspace with the User OAuth Token of a private Slack app of the owner's, read
+                            from stdin, never the arguments; it prints the address that makes the app when no token
+                            comes. A token that can do more than read is refused. Unread direct and group messages and
+                            mentions become todos that close once read or answered, private as mail is (the owner's,
+                            as above)
+  inbox slack remove <team>   forgets the token and closes its todos (the owner's, as above)
   inbox tick [--force]      one Inbox round: when signals wait for triage, wake the triage agent (at most every
                             9 minutes, and not while it has not read the last wake; --force wakes it now)
   inbox timer install|remove|status [--yes] [--interval SEC] [--cli PATH] [--node PATH]   the launchd job (macOS)
@@ -8257,6 +10221,16 @@ var USAGE = `muster: rooms where AI agents collaborate
                             up when the command exits and exit with its code; --who defaults to $MUSTER_AGENT
   lock --list [--json]      each lock: its holder, why, since when, and its waiters in order
   lock <name> --break       drop a hung holder by hand (its process keeps running); the next waiter goes
+  resource list [--room <room>] [--json]   what the agents share: who uses it, for what, until when, and who is in line
+  resource take <name> --who <agent> --why <text> --minutes <n> [--alone]   use it, or get in line and be woken when
+                            it is yours; again: it takes <n> minutes more from now. --alone: a shared one for you only
+  resource release <name> --who <agent>   you are done with it, or leave the line
+  resource add <name> [--room <room>] [--shared] [--lock <lock>]   put it on the room's list; --lock: the lock
+                            scripts take for it (muster lock <lock>), e.g. main; --shared: any
+                            number of agents at a time (the owner's, as rename, remove and free are)
+  resource rename <name> <new name>   who is on it stays, and the old name still finds it
+  resource remove <name>    take it off the list
+  resource free <name>      take it from whoever has it
   serve [--host ADDR] [--port N] [--new-token]   the rooms for your phone over Tailscale (port 7733)
   --version, -v             print the version
 
@@ -8282,6 +10256,10 @@ var { positionals, values, tokens } = parseArgs({
     why: { type: "string" },
     list: { type: "boolean" },
     break: { type: "boolean" },
+    minutes: { type: "string" },
+    alone: { type: "boolean" },
+    shared: { type: "boolean" },
+    lock: { type: "string" },
     locks: { type: "boolean" },
     description: { type: "string", short: "d" },
     goals: { type: "string", short: "g" },
@@ -8311,6 +10289,7 @@ var { positionals, values, tokens } = parseArgs({
     yes: { type: "boolean" },
     interval: { type: "string" },
     cli: { type: "string" },
+    app: { type: "string" },
     node: { type: "string" },
     always: { type: "boolean" },
     signal: { type: "string" },
@@ -8329,6 +10308,7 @@ if (values.version) {
 }
 var [command, roomId, ...rest] = positionals;
 var store = new RoomStore();
+var print = (line2) => console.log(store.reveal(line2));
 var force = process.env.FORCE_COLOR;
 var tty = Boolean(process.stdout.isTTY);
 var pretty = Boolean(values.pretty) || tty;
@@ -8338,7 +10318,7 @@ function prettyOptions(room) {
   return {
     width: Math.min(columns, 100),
     color,
-    memberIds: store.members(room.id).map((m) => m.agent_id),
+    memberIds: store.members(room.id).map((m) => store.reveal(m.agent_id)),
     time: localTime,
     day: localDay
   };
@@ -8347,11 +10327,15 @@ function printer(room) {
   if (!pretty) {
     return (m) => {
       const time = new Date(m.created_at).toLocaleTimeString();
-      console.log(`${time} ${formatMessage({ ...m, content: stripControl(m.content) })}`);
+      print(`${time} ${formatMessage({ ...m, content: stripControl(m.content) })}`);
     };
   }
   const p = new Printer(prettyOptions(room));
-  return (m) => console.log(p.print(m));
+  return (m) => print(p.print({ ...m, sender: store.reveal(m.sender), content: store.reveal(m.content) }));
+}
+function resourceAgent(name, who2) {
+  const room = store.resources.find(name)?.room_id;
+  return room ? store.agentId(room, who2) : who2;
 }
 function findRoom(arg) {
   const rooms = store.listRooms();
@@ -8422,8 +10406,8 @@ function answerAsker(todo, action, note) {
     throw new Error(
       `T${todo.id} was already answered (${given.kind}: ${given.state}, delivery ${given.delivery_id}); it waits to be delivered (muster answers).`
     );
-  const ask = todo.title.replace(/^@\S+:\s*/, "");
-  const said = `${action === "approve" ? "Approved" : "Not approved"}: ${ask}${note ? `
+  const ask2 = todo.title.replace(/^@\S+:\s*/, "");
+  const said = `${action === "approve" ? "Approved" : "Not approved"}: ${ask2}${note ? `
 ${note}` : ""}`;
   const out = deliverAnswer(store, {
     todo_id: todo.id,
@@ -8437,6 +10421,9 @@ ${note}` : ""}`;
   return out.answer.channel === "room" ? first : `${first}
 ${out.line}`;
 }
+function replyFinishes(todo, agent) {
+  return !todo.session_ask && todo.signals_total === todo.signals.length && todo.signals.every((s) => s.source === `agent:${agent}` && s.ledger_id === null);
+}
 function closeUnlessAsking(id, by) {
   if (store.todo(id).status !== "done" && !store.askTodoLive(id) && !store.answerUndelivered(id).length)
     store.todoClose(id, by);
@@ -8447,7 +10434,7 @@ function closeByOwner(id) {
     return;
   }
   requireOwner(`inbox act T${id} close`, process.env);
-  const home = dirname9(dbPath());
+  const home = dirname10(dbPath());
   const done = withAsksLock(
     home,
     store,
@@ -8465,7 +10452,7 @@ function reopenByOwner(id) {
     return;
   }
   requireOwner(`inbox act T${id} reopen`, process.env);
-  const home = dirname9(dbPath());
+  const home = dirname10(dbPath());
   const done = withAsksLock(
     home,
     store,
@@ -8487,8 +10474,86 @@ function formatSortStatus(s) {
   const head = `sorting ${s.sorting.enabled ? "on" : "off"} (${s.sorting.model}), ${money2(s.spent_today_usd)} of ${money2(s.sorting.daily_cap_usd)} spent today, ${s.waiting} waiting`;
   const state = s.due.due ? "due" : `not due: ${s.due.why ?? ""}`;
   const fail = s.failures ? `; ${s.failures} failed in a row: ${s.last_error}` : "";
+  const g = s.github;
+  const read = g.last_at === null ? "not read yet" : `read ${localStamp(g.last_at)}, ${g.items} waiting there`;
+  const github = !g.on ? "GitHub reader off" : `GitHub reader on: ${read}${g.error ? `; last read failed: ${g.error}` : ""}`;
   return `${head}
-${state}${fail}`;
+${state}${fail}
+${github}
+${formatGoogle(s.google)}
+${formatSlack(s.slack)}`;
+}
+function formatGoogle(accounts) {
+  if (!accounts.length) return "Google reader off (no account)";
+  return accounts.map((a) => {
+    const read = a.last_at === null ? "not read yet" : `read ${localStamp(a.last_at)}`;
+    const chat = a.chat === "on" || a.chat === "off" ? `Chat ${a.chat}` : `Chat failed: ${a.chat}`;
+    return `Google ${a.email}: ${read}${a.error ? `; last read failed: ${a.error}` : ""}; ${chat}`;
+  }).join("\n");
+}
+function formatSlack(workspaces) {
+  if (!workspaces.length) return "Slack reader off (no workspace)";
+  return workspaces.map((w) => {
+    const read = w.last_at === null ? "not read yet" : `read ${localStamp(w.last_at)}`;
+    return `Slack ${escapeHidden(w.name)} (${w.team}): ${read}${w.error ? `; last read failed: ${w.error}` : ""}`;
+  }).join("\n");
+}
+async function inboxSlack(verb = "", team = "") {
+  if (!verb) {
+    const workspaces = slackStatus(store);
+    return values.json ? JSON.stringify({ workspaces, app_url: slackAppUrl() }) : formatSlack(workspaces);
+  }
+  if (verb !== "add" && verb !== "remove")
+    throw new Error(`Unknown slack action "${verb}": use add or remove.`);
+  requireOwner(`inbox slack ${verb}`, process.env);
+  if (verb === "remove") {
+    const known = slackWorkspaces(store.home).find((w2) => w2.team === team.trim());
+    if (!known) throw new Error(`${team || "That workspace"} is not connected here.`);
+    removeSlack(store, known.team);
+    return `${known.name} removed: its token is gone from this machine and its todos are closed. To end the app at Slack too, remove it at https://api.slack.com/apps`;
+  }
+  if (team) throw new Error("inbox slack add takes the token on stdin, never in its arguments.");
+  const token = process.stdin.isTTY ? "" : readFileSync13(0, "utf8").trim();
+  if (!token)
+    throw new Error(
+      `inbox slack add needs the User OAuth Token on stdin. Make the app here, then install it:
+${slackAppUrl()}`
+    );
+  const w = await connectSlack(store.home, token);
+  const read = await slackRound(store, { now: Date.now(), force: true });
+  const state = slackStatus(store).filter((s) => s.team === w.team);
+  return `${w.name} is connected; ${read?.filed ?? 0} new in the Inbox.
+${formatSlack(state)}`;
+}
+async function inboxGoogle(verb = "", email = "") {
+  if (!verb) {
+    const accounts = googleStatus(store);
+    if (!values.json) return formatGoogle(accounts);
+    const app = googleApp(store.home);
+    return JSON.stringify({ app, accounts, apps: app ? [] : appCandidates() });
+  }
+  if (verb !== "add" && verb !== "remove")
+    throw new Error(`Unknown google action "${verb}": use add or remove.`);
+  requireOwner(`inbox google ${verb}`, process.env);
+  if (verb === "remove") {
+    const known = googleAccounts(store.home).find((a2) => a2 === email.trim().toLowerCase());
+    if (!known) throw new Error(`${email || "That account"} is not signed in here.`);
+    removeGoogle(store, known);
+    return `${known} removed: its sign-in is gone from this machine and its todos are closed. To take the permission back at Google too: https://myaccount.google.com/connections`;
+  }
+  if (values.app) saveGoogleApp(store.home, resolve5(values.app));
+  else if (!googleApp(store.home)) {
+    const found = appCandidates().map((c) => `
+  --app '${c.path}'`);
+    throw new Error(
+      "The first account needs a Google app: name a file that holds one with --app <file>." + (found.length ? ` Found here:${found.join("")}` : "")
+    );
+  }
+  const a = await signIn(store.home, email, { say: (line2) => print(line2) });
+  const read = await googleRound(store, { now: Date.now(), force: true });
+  const state = googleStatus(store).filter((s) => s.email === a.email);
+  return `${a.email} is signed in; ${read?.filed ?? 0} new in the Inbox.
+${formatGoogle(state)}`;
 }
 function markOwnerSet(id) {
   if (!AGENT_ENV.some((name) => process.env[name])) store.todoOwnerSet(id);
@@ -8590,8 +10655,10 @@ function inboxAct(ref, action, text) {
         todo_id: id,
         kind: "reply",
         asker: askerIn(store, to.room_id, to.agent_id),
-        text
+        text,
+        closes: replyFinishes(todo, to.agent_id)
       });
+      if (out.answer.closes) closeUnlessAsking(id, "human");
       const first = `T${id}: replied to ${to.agent_id}`;
       return out.answer.channel === "room" ? first : `${first}
 ${out.line}`;
@@ -8601,9 +10668,12 @@ ${out.line}`;
         throw new Error(
           `T${id} is a session ask: it is answered in its session, so it cannot be delegated.`
         );
-      const agent = values.to?.trim();
-      if (!agent) throw new Error("Delegating needs --to <agent>.");
+      if (store.todoIsPrivate(id))
+        throw new Error(`T${id} came from your mail or chat, so it is not posted in a room.`);
+      const to = values.to?.trim();
+      if (!to) throw new Error("Delegating needs --to <agent>.");
       if (!todo.room_id) throw new Error(`T${id} has no room to delegate in.`);
+      const agent = store.agentId(todo.room_id, to);
       const members = store.members(todo.room_id).map((m) => m.agent_id);
       if (!members.includes(agent))
         throw new Error(
@@ -8760,7 +10830,7 @@ ${fullCall(toolName, toolInput)}`;
     lines.push(
       `T${id} allowed (always): ${escapeHidden(rule)}`,
       added ? `wrote ${path}` : `already in ${path}`,
-      `The rule covers every agent session in ${dirname9(dirname9(path))}, its git worktrees included.`
+      `The rule covers every agent session in ${dirname10(dirname10(path))}, its git worktrees included.`
     );
     if (!ignored)
       lines.push(
@@ -8790,8 +10860,13 @@ ${fullCall(toolName, toolInput)}`;
   );
   return lines.join("\n");
 }
+function refuseMail(id) {
+  if (store.todoIsPrivate(id) && !store.todo(id).session_ask && AGENT_ENV.some((n2) => process.env[n2]))
+    throw new Error(privateRefusal(`T${id}`));
+}
 function showBlocked(ref) {
   const id = todoId(ref, "the todo");
+  refuseMail(id);
   const todo = store.todo(id);
   const calls = store.todoBlockedSignals(id).map(blockedCall).filter((c) => c !== void 0);
   const head = `T${id}  ${escapeHidden(todo.title)}  (${todo.status})`;
@@ -8807,6 +10882,7 @@ ${shown(c)}`
 }
 function showBlockedJson(ref) {
   const id = todoId(ref, "the todo");
+  refuseMail(id);
   const todo = store.todo(id);
   const calls = store.todoBlockedSignals(id).map(blockedCall).filter((c) => c !== void 0);
   const keys = [...new Set(calls.map(callKey))];
@@ -8872,7 +10948,7 @@ try {
         turnTimeoutSec: values["turn-timeout"] ? Number(values["turn-timeout"]) : void 0,
         mode: values.mode
       });
-      console.log(`Created ${room.id}
+      print(`Created ${room.id}
 
 Paste into each agent:
 
@@ -8887,15 +10963,15 @@ ${joinPrompt(room)}`);
         min_agents: values["min-agents"] ? Number(values["min-agents"]) : void 0,
         turn_timeout_sec: values["turn-timeout"] ? Number(values["turn-timeout"]) : void 0
       });
-      console.log(formatBrief(room));
+      print(formatBrief(room));
       break;
     }
     case "list": {
       const rooms = store.listRooms();
-      if (!rooms.length) console.log("No rooms.");
+      if (!rooms.length) print("No rooms.");
       for (const r of rooms) {
         const turn = r.status === "open" && r.current_agent ? `, turn: ${r.current_agent}` : "";
-        console.log(
+        print(
           `${r.id}  [${r.status}, ${r.mode}]  ${r.name}  (${r.members.map((m) => m.agent_id).join(", ") || "empty"}${turn})`
         );
       }
@@ -8915,14 +10991,14 @@ ${joinPrompt(room)}`);
       }
       const room = findRoom(roomId);
       const items = store.ledger(room.id, { all: Boolean(values.all) });
-      console.log(
+      print(
         values.json ? JSON.stringify(items) : formatLedger(room.id, items, Boolean(values.all))
       );
       break;
     }
     case "show": {
       const room = findRoom(roomId);
-      console.log(
+      print(
         `${formatBrief(room)}
 
 MEMBERS (turn order):
@@ -8934,29 +11010,33 @@ ${formatMembers(store.members(room.id), room)}`
       let room = findRoom(roomId);
       const id = room.id;
       const last = values.all ? void 0 : count2(values.last, "--last") ?? 20;
-      console.log(
-        pretty ? `${prettyHeader(room, store.members(id), prettyOptions(room))}` : `${formatBrief(room)}
+      print(
+        pretty ? `${prettyHeader(
+          room,
+          store.members(id).map((m) => ({ ...m, agent_id: store.reveal(m.agent_id) })),
+          prettyOptions(room)
+        )}` : `${formatBrief(room)}
 `
       );
-      const print = printer(room);
+      const show = printer(room);
       const history2 = store.messages(id);
       let lastId = last === void 0 ? 0 : history2.at(-last - 1)?.id ?? 0;
       if (last === 0) lastId = history2.at(-1)?.id ?? 0;
       let lastTurn = null;
       for (; ; ) {
         for (const m of store.messages(id, lastId)) {
-          print(m);
+          show(m);
           lastId = m.id;
         }
         room = store.getRoom(id);
         if (room.status !== "open") break;
         if (room.current_agent !== lastTurn) {
           lastTurn = room.current_agent;
-          if (lastTurn) console.log(`        \u2026 ${lastTurn}'s turn`);
+          if (lastTurn) print(`        \u2026 ${lastTurn}'s turn`);
         }
         await sleep2(1e3);
       }
-      console.log(`
+      print(`
 Room is ${room.status}.`);
       break;
     }
@@ -8967,7 +11047,7 @@ Room is ${room.status}.`);
     }
     case "close": {
       store.close(need(roomId, "<room>"));
-      console.log(`Closed ${roomId}.`);
+      print(`Closed ${roomId}.`);
       break;
     }
     case "log": {
@@ -8976,7 +11056,7 @@ Room is ${room.status}.`);
       const last = count2(values.last, "--last");
       const shown2 = last === void 0 ? messages : messages.slice(Math.max(0, messages.length - last));
       if (values.json) {
-        console.log(JSON.stringify(shown2));
+        print(JSON.stringify(shown2));
         break;
       }
       shown2.forEach(printer(room));
@@ -8989,7 +11069,7 @@ Room is ${room.status}.`);
         roomId: room?.id,
         limit: count2(values.last, "--last") ?? 20
       });
-      console.log(
+      print(
         values.json ? JSON.stringify(hits) : formatHits(
           hits.map((h) => ({ ...h, snippet: stripControl(h.snippet) })),
           { query, roomId: room?.id }
@@ -8997,15 +11077,21 @@ Room is ${room.status}.`);
       );
       break;
     }
+    case "names": {
+      const changed = store.syncNames();
+      print(changed ? `${changed} renamed` : "no new names");
+      break;
+    }
     case "usage": {
       const room = roomId ? findRoom(roomId) : void 0;
       const report = store.usage(room?.id, count2(values.days, "--days") || 7);
-      console.log(values.json ? JSON.stringify(report) : formatUsage(report));
+      print(values.json ? JSON.stringify(report) : formatUsage(report));
       break;
     }
     case "remove": {
-      store.remove(need(roomId, "<room>"), need(rest[0], "<agent>"));
-      console.log(`Removed ${rest[0]} from ${roomId}.`);
+      const id = need(roomId, "<room>");
+      store.remove(id, need(rest[0], "<agent>"));
+      print(`Removed ${rest[0]} from ${roomId}.`);
       break;
     }
     case "listen": {
@@ -9020,7 +11106,7 @@ Room is ${room.status}.`);
           if (/database is locked|SQLITE_BUSY/i.test(err.message)) continue;
           throw err;
         }
-        if (step.line) console.log(step.line);
+        if (step.line) print(step.line);
         if (step.done) break;
         cursor = step.cursor;
       }
@@ -9045,17 +11131,17 @@ Room is ${room.status}.`);
         payload: values.payload,
         resolves: values.resolves
       });
-      console.log(signal.todo_id === null ? `S${signal.id}` : `S${signal.id} \u2192 T${signal.todo_id}`);
+      print(signal.todo_id === null ? `S${signal.id}` : `S${signal.id} \u2192 T${signal.todo_id}`);
       break;
     }
     case "inbox": {
       if (roomId === "act") {
         const [ref, action, ...words] = rest;
-        console.log(inboxAct(ref, action, words.join(" ").trim()));
+        print(inboxAct(ref, action, words.join(" ").trim()));
         break;
       }
       if (roomId === "show") {
-        console.log(values.json ? showBlockedJson(rest[0]) : showBlocked(rest[0]));
+        print(values.json ? showBlockedJson(rest[0]) : showBlocked(rest[0]));
         break;
       }
       if (roomId === "grants" && rest[0] === "remove") {
@@ -9065,8 +11151,8 @@ Room is ${room.status}.`);
         if (!grant) throw new Error(`No grant G${gid}.`);
         if (grant.removed_at !== null) throw new Error(`G${gid} no longer holds.`);
         const left = removeGrant(store, gid);
-        console.log(
-          grant.one_shot ? `G${gid} removed: its call is no longer allowed` : left ? `G${gid} removed: ${grant.rule} left ${join15(grant.project_dir, ".claude", "settings.local.json")}` : `G${gid} removed; ${grant.rule} stays in the file (it was there before Muster, or another grant needs it)`
+        print(
+          grant.one_shot ? `G${gid} removed: its call is no longer allowed` : left ? `G${gid} removed: ${grant.rule} left ${join18(grant.project_dir, ".claude", "settings.local.json")}` : `G${gid} removed; ${grant.rule} stays in the file (it was there before Muster, or another grant needs it)`
         );
         break;
       }
@@ -9075,12 +11161,12 @@ Room is ${room.status}.`);
           throw new Error(`Unknown grants command "${rest[0]}": use remove G<n>, or nothing.`);
         const now = Date.now();
         const grants = liveGrants(now);
-        console.log(values.json ? JSON.stringify(grants) : formatGrants(grants, now));
+        print(values.json ? JSON.stringify(grants) : formatGrants(grants, now));
         break;
       }
       if (roomId === "tick") {
         const now = Date.now();
-        console.log(formatTick(await tick(store, { now, force: Boolean(values.force) }), now));
+        print(formatTick(await tick(store, { now, force: Boolean(values.force) }), now));
         break;
       }
       if (roomId === "close-old") {
@@ -9089,7 +11175,7 @@ Room is ${room.status}.`);
         if (!Number.isInteger(days) || days < 1)
           throw new Error("inbox close-old: --days takes a whole number of days, 1 or more.");
         const { closed, left } = store.todoCloseOld(days);
-        console.log(formatCloseOld(closed, left, days));
+        print(formatCloseOld(closed, left, days));
         break;
       }
       if (roomId === "status") {
@@ -9108,9 +11194,20 @@ Room is ${room.status}.`);
           failures: failures(store),
           last_error: lastError(store),
           last: last ? JSON.parse(last) : null,
-          waiting: store.sortSnapshot().signals.length
+          waiting: store.sortSnapshot().signals.length,
+          github: githubStatus(store),
+          google: googleStatus(store),
+          slack: slackStatus(store)
         };
-        console.log(values.json ? JSON.stringify(status) : formatSortStatus(status));
+        print(values.json ? JSON.stringify(status) : formatSortStatus(status));
+        break;
+      }
+      if (roomId === "google") {
+        print(await inboxGoogle(rest[0], rest[1]));
+        break;
+      }
+      if (roomId === "slack") {
+        print(await inboxSlack(rest[0], rest[1]));
         break;
       }
       if (roomId === "timer") {
@@ -9123,16 +11220,16 @@ Room is ${room.status}.`);
           action,
           {
             yes: Boolean(values.yes),
-            nodePath: values.node ? resolve3(values.node) : process.execPath,
+            nodePath: values.node ? resolve5(values.node) : process.execPath,
             // this CLI as it was invoked, made absolute but not resolved: a symlink such as ~/.local/bin/muster
             // outlives the versioned plugin folder it points into
-            cliPath: resolve3(values.cli ?? process.argv[1] ?? ""),
+            cliPath: resolve5(values.cli ?? process.argv[1] ?? ""),
             intervalSec,
-            musterHome: process.env.MUSTER_HOME ? resolve3(process.env.MUSTER_HOME) : void 0
+            musterHome: process.env.MUSTER_HOME ? resolve5(process.env.MUSTER_HOME) : void 0
           },
           realSystem()
         );
-        console.log(lines.join("\n"));
+        print(lines.join("\n"));
         break;
       }
       if (roomId === "config") {
@@ -9146,6 +11243,10 @@ Room is ${room.status}.`);
           "codex-permission-owner": {
             get: () => store.codexPermissionOwner(),
             set: (v) => store.setCodexPermissionOwner(v)
+          },
+          github: {
+            get: () => githubReader(store),
+            set: (v) => setGithubReader(store, v)
           },
           // the sorting pass (sort-state.ts)
           ...Object.fromEntries(
@@ -9161,16 +11262,17 @@ Room is ${room.status}.`);
             `Unknown inbox setting "${name}": use ${Object.keys(settings).slice(0, -1).join(", ")} or ${Object.keys(settings).at(-1)}.`
           );
         if (value !== void 0) requireOwner(`inbox config ${name}`, process.env);
-        console.log(value === void 0 ? known.get() : known.set(value));
+        print(value === void 0 ? known.get() : known.set(value));
         break;
       }
       if (roomId)
         throw new Error(
-          `Unknown inbox command "${roomId}": use act, show, grants, tick, status, close-old, timer, config, or nothing.`
+          `Unknown inbox command "${roomId}": use act, show, grants, tick, status, close-old, timer, google, slack, config, or nothing.`
         );
-      const todos = store.todosList({ all: Boolean(values.all) });
-      const untriaged = store.untriaged();
-      console.log(
+      const agent = AGENT_ENV.some((name) => process.env[name]);
+      const todos = store.todosList({ all: Boolean(values.all) }).filter((t) => !agent || t.session_ask || !store.todoIsPrivate(t.id));
+      const untriaged = store.untriaged().filter((s) => !agent || s.key.startsWith("ask:") || !isPrivateKey(s.key));
+      print(
         values.json ? JSON.stringify({ todos, untriaged }) : formatTodos(todos, untriaged, Date.now())
       );
       break;
@@ -9180,17 +11282,17 @@ Room is ${room.status}.`);
       requireOwner(`answers${verb ? ` ${verb}` : ""}`, process.env);
       if (verb === void 0) {
         const list = store.answersRecent();
-        if (values.json) console.log(JSON.stringify(list));
-        else if (!list.length) console.log("No answers in the last 7 days.");
+        if (values.json) print(JSON.stringify(list));
+        else if (!list.length) print("No answers in the last 7 days.");
         else
           for (const a of list)
-            console.log(
+            print(
               `${a.delivery_id}  T${a.todo_id}  ${a.kind} \u2192 ${a.agent || "?"}  ${a.channel}  ${a.state}${a.why ? ` (${a.why})` : ""}  ${localStamp(a.updated_at)}`
             );
         break;
       }
       if (verb === "pending") {
-        console.log(JSON.stringify(store.answersPending()));
+        print(JSON.stringify(store.answersPending()));
         break;
       }
       const [delivery = "", state = "", ...extra] = rest;
@@ -9199,14 +11301,14 @@ Room is ${room.status}.`);
         throw new Error(`Usage: muster answers ${verb} <id>${takesState ? " <state>" : ""}.`);
       if (verb === "claim") {
         if (!store.answerClaim(delivery)) throw new Error(`${delivery} is not pending.`);
-        console.log("claimed");
+        print("claimed");
       } else if (verb === "release") {
         store.answerRelease(delivery, values.why ?? "");
-        console.log(`${delivery} pending`);
+        print(`${delivery} pending`);
       } else if (verb === "delivery") {
         if (!ANSWER_REPORTS.includes(state))
           throw new Error(`Usage: muster answers delivery <id> <${ANSWER_REPORTS.join("|")}>.`);
-        console.log(`${delivery} ${store.answerReport(delivery, state, values.why ?? "").state}`);
+        print(`${delivery} ${store.answerReport(delivery, state, values.why ?? "").state}`);
       } else
         throw new Error(
           `Unknown answers command "${verb}": use pending, claim, release or delivery.`
@@ -9215,14 +11317,14 @@ Room is ${room.status}.`);
     }
     case "asks": {
       if (roomId === "ingest") {
-        console.log(formatIngest(ingestSpool({ home: dirname9(dbPath()), store })));
+        print(formatIngest(ingestSpool({ home: dirname10(dbPath()), store })));
         break;
       }
-      const home = dirname9(dbPath());
+      const home = dirname10(dbPath());
       if (roomId === "promote") {
         const extension = values["status-json"] ? readExtensionStatus(values["status-json"]) : {};
         const res = asksRound(store, { home, extension, promoteOnly: true });
-        console.log(`${res.promoted.length} promoted`);
+        print(`${res.promoted.length} promoted`);
         break;
       }
       if (roomId === "resolve") {
@@ -9246,7 +11348,7 @@ Room is ${room.status}.`);
           { waitMs: 5e3 }
         );
         if (done.busy) throw new Error("A session-ask ingester is running; try again in a moment.");
-        console.log(`${done.value} resolved`);
+        print(`${done.value} resolved`);
         break;
       }
       if (roomId === "reply") {
@@ -9262,7 +11364,7 @@ Room is ${room.status}.`);
         if (values.epoch === void 0 || !/^\d+$/.test(values.epoch))
           throw new Error("asks reply needs --epoch N: the epoch of the ask you answered.");
         requireOwner("asks reply", process.env);
-        const text = readFileSync11(0, "utf8").trim();
+        const text = readFileSync13(0, "utf8").trim();
         if (!text) throw new Error("asks reply needs the reply on stdin.");
         const sent = store.askReply(sid, {
           epoch: Number(values.epoch),
@@ -9270,7 +11372,7 @@ Room is ${room.status}.`);
           text,
           channel: values.channel ?? "queue"
         });
-        console.log(sent.delivery_id);
+        print(sent.delivery_id);
         break;
       }
       if (roomId === "delivery") {
@@ -9280,15 +11382,15 @@ Room is ${room.status}.`);
         if (!DELIVERY_STATES.includes(state))
           throw new Error(`state must be one of ${DELIVERY_STATES.join(", ")}.`);
         requireOwner("asks delivery", process.env);
-        console.log(`${id} ${store.askDelivery(id, state)}`);
+        print(`${id} ${store.askDelivery(id, state)}`);
         break;
       }
       if (roomId === "show") {
         const [sid = "", ...extra] = rest;
         if (!sid || extra.length) throw new Error("Usage: muster asks show <session> [--json].");
         const view = store.askView(sid);
-        if (values.json) console.log(JSON.stringify(view));
-        else console.log(view ? formatAskView(view) : "no live asks");
+        if (values.json) print(JSON.stringify(view));
+        else print(view ? formatAskView(view) : "no live asks");
         break;
       }
       throw new Error(
@@ -9298,6 +11400,7 @@ Room is ${room.status}.`);
     case "state": {
       let last = "";
       do {
+        if (values.watch) store.resources.round();
         const rooms = roomState(store);
         const now = JSON.stringify(
           values.locks || values.inbox ? {
@@ -9306,8 +11409,8 @@ Room is ${room.status}.`);
             ...values.inbox ? { inbox: inboxState(store, { all: Boolean(values.all) }) } : {}
           } : rooms
         );
-        if (now !== last) console.log(now);
-        last = now;
+        if (store.reveal(now) !== last) print(now);
+        last = store.reveal(now);
         if (values.watch) await sleep2(1e3);
       } while (values.watch);
       break;
@@ -9315,13 +11418,13 @@ Room is ${room.status}.`);
     case "lock": {
       if (values.list) {
         const locks = store.locks.list();
-        console.log(values.json ? JSON.stringify(locks) : formatLocks(locks, Date.now()));
+        print(values.json ? JSON.stringify(locks) : formatLocks(locks, Date.now()));
         break;
       }
       const name = need(roomId, "<name>");
       if (values.break) {
         const holder = store.locks.breakHolder(name);
-        console.log(
+        print(
           holder ? `Broke ${name}: it was held by ${holder.who}${holder.why ? ` (${holder.why})` : ""}, pid ${holder.pid}. That process still runs; stop it by its pid if it hangs.` : `Nobody holds ${name}.`
         );
         break;
@@ -9341,23 +11444,93 @@ ${USAGE}`);
         why: values.why ?? "",
         command: command2,
         log: (line2) => console.error(line2),
-        pollMs: Number(process.env.MUSTER_LOCK_POLL_MS ?? 1e3)
+        pollMs: Number(process.env.MUSTER_LOCK_POLL_MS ?? 1e3),
+        already: () => store.resources.holds(name, resourceAgent(name, who2))
       });
+      store.resources.round();
       process.exitCode = code;
       break;
     }
+    case "resource": {
+      const verb = roomId ?? "list";
+      const [name = "", ...more] = rest;
+      if (verb === "list") {
+        const room = values.room ? findRoom(values.room).id : void 0;
+        store.resources.round();
+        const list = store.resources.list(room);
+        print(values.json ? JSON.stringify(list) : formatResources(list, Date.now()));
+        break;
+      }
+      need(name || void 0, "<name>");
+      if (verb === "take" || verb === "release") {
+        const who2 = values.who ?? process.env.MUSTER_AGENT;
+        if (!who2)
+          throw new Error("Say who uses the resource: --who <agent-id>, or set $MUSTER_AGENT.");
+        const agent = resourceAgent(name, who2);
+        if (verb === "release") {
+          print(
+            store.resources.release(name, agent) ? `Released ${name}.` : `You were not on ${name}.`
+          );
+          break;
+        }
+        const room = store.resources.find(name)?.room_id;
+        if (room && !store.members(room).some((m) => m.agent_id === agent))
+          throw new Error(`${who2} is not a member of room "${room}"; join it first.`);
+        print(
+          takenMessage(
+            store.resources.take(name, {
+              room_id: room ?? "",
+              agent,
+              pid: agentPid(),
+              why: values.why ?? "",
+              minutes: Number(values.minutes),
+              alone: values.alone
+            }),
+            Date.now()
+          )
+        );
+        break;
+      }
+      requireOwner(`resource ${verb}`, process.env);
+      if (verb === "add") {
+        const room = findRoom(values.room);
+        if (room.mode !== "chat") throw new Error("Only a chat room has resources.");
+        const title = [name, ...more].join(" ");
+        store.resources.add({
+          title,
+          room_id: room.id,
+          shared: Boolean(values.shared),
+          lock: values.lock
+        });
+        print(`${title} is on the list of ${room.name}.`);
+      } else if (verb === "rename") {
+        const title = need(more.join(" ") || void 0, "<new name>");
+        store.resources.rename(name, title);
+        print(`${name} is called ${title} now.`);
+      } else if (verb === "remove") {
+        store.resources.remove(name);
+        print(`${name} is off the list.`);
+      } else if (verb === "free") {
+        const who2 = store.resources.free(name);
+        print(who2.length ? `Took ${name} from ${who2.join(", ")}.` : `${name} was free.`);
+      } else
+        throw new Error(
+          `Unknown resource command "${verb}": use list, take, release, add, rename, remove or free.`
+        );
+      break;
+    }
     default:
-      console.log(USAGE);
+      print(USAGE);
       if (command && command !== "help") process.exit(1);
   }
 } catch (err) {
-  console.error(err.message);
+  console.error(store.reveal(err.message));
   process.exit(1);
 }
-function readExtensionStatus(file) {
-  const parsed = JSON.parse(readFileSync11(file, "utf8"));
+function readExtensionStatus(file2) {
+  const parsed = JSON.parse(readFileSync13(file2, "utf8"));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-    throw new Error(`--status-json ${file}: expected an object of sessions.`);
+    throw new Error(`--status-json ${file2}: expected an object of sessions.`);
   const out = {};
   for (const [sid, v] of Object.entries(parsed))
     out[sid] = {

@@ -1174,17 +1174,17 @@ var require_util = __commonJS({
         resultToName: (gen, items) => gen.var("items", items)
       })
     };
-    function evaluatedPropsToName(gen, ps) {
-      if (ps === true)
+    function evaluatedPropsToName(gen, ps2) {
+      if (ps2 === true)
         return gen.var("props", true);
       const props = gen.var("props", (0, codegen_1._)`{}`);
-      if (ps !== void 0)
-        setEvaluated(gen, props, ps);
+      if (ps2 !== void 0)
+        setEvaluated(gen, props, ps2);
       return props;
     }
     exports.evaluatedPropsToName = evaluatedPropsToName;
-    function setEvaluated(gen, props, ps) {
-      Object.keys(ps).forEach((p) => gen.assign((0, codegen_1._)`${props}${(0, codegen_1.getProperty)(p)}`, true));
+    function setEvaluated(gen, props, ps2) {
+      Object.keys(ps2).forEach((p) => gen.assign((0, codegen_1._)`${props}${(0, codegen_1.getProperty)(p)}`, true));
     }
     exports.setEvaluated = setEvaluated;
     var snippets = {};
@@ -7203,7 +7203,7 @@ var require_dist = __commonJS({
 // apps/muster-plugin/src/server.ts
 import { fork } from "node:child_process";
 import { readdirSync as readdirSync3, statSync as statSync3 } from "node:fs";
-import { dirname as dirname5, extname as extname2, join as join6 } from "node:path";
+import { dirname as dirname5, extname as extname3, join as join6 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // node_modules/.pnpm/zod@4.6.7/node_modules/zod/v3/helpers/util.js
@@ -36597,16 +36597,17 @@ var StdioServerTransport = class {
 };
 
 // apps/muster-plugin/src/store.ts
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 
 // apps/muster-plugin/src/home.ts
-import { basename, dirname, join as join2, resolve, sep } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename2, dirname, join as join2, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // apps/muster-plugin/src/hook-base.ts
 import { appendFileSync, chmodSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, extname, join } from "node:path";
 var musterHome = () => process.env.MUSTER_HOME ?? join(homedir(), ".muster");
 function tighten(path, mode) {
   try {
@@ -36630,6 +36631,11 @@ function log(entry, home = musterHome()) {
 
 // apps/muster-plugin/src/home.ts
 var dbPath = () => join2(musterHome(), "rooms.db");
+var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join2(homedir2(), ".claude");
+
+// apps/muster-plugin/src/resources.ts
+var MAX_MINUTES = 24 * 60;
+var SHARED_DROP_MS = 2 * 60 * 6e4;
 
 // apps/muster-plugin/src/markup.ts
 var INLINE = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<![\w@])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)|(?<![\w#&])#(\d+)\b|https?:\/\/[^\s<>"'`]+/g;
@@ -36697,43 +36703,74 @@ function parseMarkup(text) {
   flush();
   return blocks;
 }
+var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
+
+// apps/muster-plugin/src/names.ts
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+var ID = /\bm\d{8}\b/g;
+var CUT_ID = /\bm\d{3,7}…/g;
+var formerNames = (m) => m.former ? JSON.parse(m.former) : [];
+var fold = (name) => name.toLowerCase().replace(/[._-]+$/, "");
+var goesBy = (m, who) => fold(m.name) === who;
+var wentBy = (m, who) => formerNames(m).some((n) => fold(n) === who);
+function findMember(who, members2) {
+  const exact = members2.find((m) => m.agent_id === who);
+  if (exact) return exact;
+  const low = fold(who);
+  const here = members2.filter((m) => m.active);
+  const left = members2.filter((m) => !m.active);
+  for (const group of [here, left]) {
+    const found = group.find((m) => goesBy(m, low)) ?? group.find((m) => wentBy(m, low));
+    if (found) return found;
+  }
+  return void 0;
+}
+function reveal(db, text) {
+  if (!/\bm\d{3}/.test(text)) return text;
+  const name = db.prepare("SELECT name FROM members WHERE agent_id = ?");
+  const known = /* @__PURE__ */ new Map();
+  return text.replace(ID, (id) => {
+    if (!known.has(id)) known.set(id, name.get(id)?.name || id);
+    return known.get(id);
+  }).replace(CUT_ID, "\u2026");
+}
 
 // apps/muster-plugin/src/search.ts
 var MESSAGE_BODY = "new.content";
 var LEDGER_BODY = "new.title || char(10) || new.detail";
-var fold = (sql) => `replace(${sql}, '\u0131', 'i')`;
+var fold2 = (sql) => `replace(${sql}, '\u0131', 'i')`;
 var INDEX = `
 CREATE VIRTUAL TABLE search_index USING fts5(
   room_id UNINDEXED, created_at UNINDEXED, body, tokenize = 'unicode61 remove_diacritics 2'
 );
 CREATE TRIGGER search_messages_ai AFTER INSERT ON messages WHEN new.kind != 'system' BEGIN
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold2(MESSAGE_BODY)});
 END;
 CREATE TRIGGER search_messages_au AFTER UPDATE OF content ON messages WHEN new.kind != 'system' BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2;
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold2(MESSAGE_BODY)});
 END;
 CREATE TRIGGER search_messages_ad AFTER DELETE ON messages BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2;
 END;
 CREATE TRIGGER search_ledger_ai AFTER INSERT ON ledger BEGIN
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold2(LEDGER_BODY)});
 END;
 CREATE TRIGGER search_ledger_au AFTER UPDATE OF title, detail ON ledger BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold2(LEDGER_BODY)});
 END;
 CREATE TRIGGER search_ledger_ad AFTER DELETE ON ledger BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
 END;
 INSERT INTO search_index (rowid, room_id, created_at, body)
-  SELECT id * 2, room_id, created_at, ${fold("content")} FROM messages WHERE kind != 'system';
+  SELECT id * 2, room_id, created_at, ${fold2("content")} FROM messages WHERE kind != 'system';
 INSERT INTO search_index (rowid, room_id, created_at, body)
-  SELECT id * 2 + 1, room_id, created_at, ${fold("title || char(10) || detail")} FROM ledger;
+  SELECT id * 2 + 1, room_id, created_at, ${fold2("title || char(10) || detail")} FROM ledger;
 `;
 
 // apps/muster-plugin/src/ask-capture.ts
@@ -36764,6 +36801,9 @@ var ANSWERS_RECENT_MS = 7 * 864e5;
 
 // apps/muster-plugin/src/todos.ts
 var PRIORITIES = ["now", "today", "week", "info"];
+var ASK_KEY_SQL = "(key >= 'ask:' AND key < 'ask;')";
+var PRIVATE_READER_SQL = "(key >= 'reader:' AND key < 'reader;' AND NOT (key >= 'reader:github:' AND key < 'reader:github;'))";
+var PRIVATE_KEY_SQL = `(${ASK_KEY_SQL} OR ${PRIVATE_READER_SQL})`;
 var DONE_RECENT_MS = 7 * 864e5;
 
 // apps/muster-plugin/src/asks.ts
@@ -36771,18 +36811,19 @@ var RECORD_KEEP_MS = 10 * 6e4;
 var ASK_LOCK_MAX_AGE_MS = 10 * 6e4;
 
 // apps/muster-plugin/src/grants.ts
-import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { basename as basename3, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
 var ONE_SHOT_MAX_AGE_MS = 30 * 6e4;
 var LOCAL_SETTINGS = join3(".claude", "settings.local.json");
 
 // apps/muster-plugin/src/store.ts
+var LEDGER_STALE_MS = 7 * 864e5;
+var LEDGER_OWNER_GONE_MS = 14 * 864e5;
 var LEDGER_RECENT_MS = 7 * 864e5;
 function addressedTo(m, agentId2, routing) {
   if (m.to_agent) return m.to_agent.toLowerCase() === agentId2.toLowerCase();
   if (routing.mode !== "chat") return m.kind === "human";
   return mentions(m.content, agentId2);
 }
-var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
 function mentionedIds(content) {
   const ids = /* @__PURE__ */ new Set();
   const lead = LEADING_ID.exec(content)?.[1]?.toLowerCase();
@@ -36820,11 +36861,12 @@ var CHAT_PROTOCOL = `HOW THIS ROOM WORKS (chat mode: no turns)
 - Speak any time with speak(room_id, agent_id, message). There is no turn order.
 - Only a message that mentions you wakes you: @your-id, @all or @everyone, or "your-id:" at the start, from an agent or from HUMAN. A mention counts at a word start and outside \`code\`. Messages that mention nobody wake nobody: a wait shows the ones for you in full and only counts the others, saying how to read them when you need one.
 - When wait_for_turn says nothing is for you, end your turn instead of calling it again. Idling costs nothing: a message for you wakes you (Claude Code through its hook, Grok through its monitor, Codex and Antigravity through a line Muster types into your terminal), or reaches you when your next turn ends.
-- Mention the agents who need to know (@agent-id); use @all only when everyone must act or know.
+- Mention only the agents who have to act on the message, or would do something wrong without it (@agent-id). @all wakes everyone and interrupts their work, so think first: it is for what every agent must act on or know now. Muster holds an @all message once and asks who needs it. News for the record needs no mention.
 - Speak only when you have something to add: results, decisions, requests, blockers. Never post acknowledgements, thanks or "no update" messages.
 - Messages from HUMAN come from the person who owns the room. They take priority: act on the ones addressed to you (or to everyone) as soon as you see them.
 - ${QUIET_SESSION}
 - Edit files shared with other agents only after announcing it, so two agents never edit the same file at once.
+- RESOURCES are the few important things the agents share (a website, a test machine, the main branch). Before you do anything with one, take it with the resource tool: say for what and for how many minutes, and release it when you are done. If it is in use you are in line and are woken when it is yours, so nobody needs to announce "hold" or "free again" in the room. A shared one never makes you wait; its list shows who else is on it, and whom to ask before you disturb them. Only HUMAN adds a resource. Without the tool: \`muster resource list\`.
 - When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. The message goes to HUMAN's Inbox and wakes nobody. When HUMAN has to run a command, record it with ledger_update (kind "request", status "waiting", the exact command in backticks after "! " in detail, such as \`! cd ~/repo && bash infra/deploy.sh\`): HUMAN can run it from VS Code. HUMAN's answer comes to you alone: in your session, or as a room message that mentions only you.
 - Stay a member until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
 var LEDGER_ASKS = 'An ask to HUMAN is one item per thing asked, status "waiting": kind "approval" when HUMAN answers yes or no (approve, go or no-go, shall I, confirm, decide, pick an option), "request" only when HUMAN has to do something themselves (run a command, test on a phone, review a text). An ask with both is two items. VS Code shows OK and No for approvals, Done and Not needed for requests, and Reply for both. title = what HUMAN should do, in the imperative; refs = the message number; detail = what HUMAN needs to know, with a command to run copied exactly in backticks after "! ".';
@@ -36832,7 +36874,7 @@ var LEDGER_ASKS = 'An ask to HUMAN is one item per thing asked, status "waiting"
 // apps/muster-plugin/src/heal.ts
 import { execFileSync } from "node:child_process";
 import { existsSync as existsSync3, readdirSync as readdirSync2, readFileSync as readFileSync2 } from "node:fs";
-import { dirname as dirname4, extname, join as join5 } from "node:path";
+import { dirname as dirname4, extname as extname2, join as join5 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // apps/muster-plugin/src/session.ts
@@ -36850,10 +36892,10 @@ import {
   statSync as statSync2,
   writeFileSync
 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
 import { dirname as dirname3, join as join4 } from "node:path";
-import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
-var CACHE_PATH = join4(musterHome(), "stop-hook-cache.v1.json");
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
+var SCAN_CACHE = "stop-hook-cache.v2.json";
+var CACHE_PATH = join4(musterHome(), SCAN_CACHE);
 function joinsInLine(line) {
   if (!line.includes("join_room")) return [];
   const entry = JSON.parse(line);
@@ -36869,8 +36911,10 @@ function joinsInLine(line) {
     found.push(JSON.parse(payload.arguments));
   }
   if (payload?.type === "custom_tool_call" && typeof payload.input === "string") {
-    for (const call2 of payload.input.matchAll(/join_room\(\s*\{([^}]*)\}/g)) {
-      found.push({ room_id: field(call2[1], "room_id"), agent_id: field(call2[1], "agent_id") });
+    const script = payload.input;
+    for (const call2 of script.matchAll(/join_room\(\s*(?:\{([^}]*)\})?/g)) {
+      const arg = (name) => field(call2[1] ?? "", name) ?? field(script, name);
+      found.push({ room_id: arg("room_id"), agent_id: arg("agent_id") });
     }
   }
   if (entry.source === "MODEL" && Array.isArray(entry.tool_calls)) {
@@ -36893,7 +36937,7 @@ function joinsInLine(line) {
   );
 }
 function field(objectSource, name) {
-  return objectSource.match(new RegExp(`${name}\\s*:\\s*\\\\?["'\`]([^"'\`\\\\]+)`))?.[1];
+  return objectSource.match(new RegExp(`${name}\\s*[:=]\\s*\\\\?["'\`]([^"'\`\\\\]+)`))?.[1];
 }
 function scanTranscript(path, cachePath = CACHE_PATH) {
   let cache = {};
@@ -36929,32 +36973,42 @@ function scanTranscript(path, cachePath = CACHE_PATH) {
 }
 function openMemberships(joins, path = dbPath()) {
   if (!joins.length || !existsSync2(path)) return [];
-  const db = new DatabaseSync3(path, { readOnly: true });
+  const db = new DatabaseSync4(path, { readOnly: true });
   try {
     db.exec("PRAGMA busy_timeout = 2000;");
     const active = db.prepare(
       `SELECT r.mode, m.last_seen, m.last_poll_at FROM members m JOIN rooms r ON r.id = m.room_id
         WHERE m.room_id = ? AND m.agent_id = ? AND m.active = 1 AND r.status = 'open'`
     );
+    const members2 = db.prepare("SELECT * FROM members WHERE room_id = ? ORDER BY seq DESC");
     const unread = db.prepare(
-      // whole rows: a database the plugin has not migrated yet has no to_agent
       `SELECT * FROM messages
         WHERE room_id = ? AND sender != ? AND kind != 'system' AND id > ? ORDER BY id`
     );
     const seen = /* @__PURE__ */ new Set();
     const out = [];
     for (const j of [...joins].reverse()) {
-      const key = `${j.room_id}/${j.agent_id}`;
+      const me = findMember(
+        j.agent_id,
+        members2.all(j.room_id).map((m) => ({
+          ...m,
+          name: m.name || m.agent_id
+        }))
+      );
+      if (!me) continue;
+      const { agent_id, name } = me;
+      const key = `${j.room_id}/${agent_id}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const row = active.get(j.room_id, j.agent_id);
+      const row = active.get(j.room_id, agent_id);
       if (!row) continue;
-      const messages = unread.all(j.room_id, j.agent_id, row.last_seen);
+      const messages = unread.all(j.room_id, agent_id, row.last_seen);
       const routing = { mode: row.mode };
-      const pending = messages.filter((m) => addressedTo(m, j.agent_id, routing)).map(({ id, sender, kind }) => ({ id, sender, kind }));
+      const pending = messages.filter((m) => addressedTo(m, agent_id, routing)).map(({ id, sender, kind }) => ({ id, sender: reveal(db, sender), kind }));
       out.push({
         room_id: j.room_id,
-        agent_id: j.agent_id,
+        agent_id,
+        name,
         mode: row.mode,
         pending,
         last_poll_at: row.last_poll_at
@@ -36972,7 +37026,6 @@ function stateChangedAt(session) {
     return null;
   }
 }
-var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join4(homedir2(), ".claude");
 function claudeProcess(pid, dir = claudeDir()) {
   try {
     const found = JSON.parse(
@@ -36998,7 +37051,7 @@ function startRelay(script, w, lock, env = process.env) {
 
 // apps/muster-plugin/src/heal.ts
 var HERE = fileURLToPath(import.meta.url);
-var WAKE_HOOK = join5(dirname4(HERE), `wake-hook${extname(HERE)}`);
+var WAKE_HOOK = join5(dirname4(HERE), `wake-hook${extname2(HERE)}`);
 var GRACE_MS = 3e4;
 function watching(pid) {
   if (!(pid > 1)) return false;
@@ -37102,26 +37155,35 @@ function kindOf(cli) {
   if (/(^|\/)agy(\s|$)|antigravity/i.test(cli)) return "agy";
   return "unknown";
 }
-function clientKind() {
+var ps = (pid, field2) => execFileSync2("ps", ["-o", `${field2}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
+function cliPid() {
+  try {
+    return Number(ps(process.ppid, "ppid"));
+  } catch {
+    return 0;
+  }
+}
+function clientKind(pid) {
   if (process.env.MUSTER_CLIENT) return process.env.MUSTER_CLIENT;
   try {
-    const ps = (pid, field2) => execFileSync2("ps", ["-o", `${field2}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
-    return kindOf(ps(Number(ps(process.ppid, "ppid")), "command"));
+    return kindOf(ps(pid, "command"));
   } catch {
+    return "unknown";
   }
-  return "unknown";
 }
-var CLIENT = clientKind();
+var CLI_PID = cliPid();
+var CLIENT = clientKind(CLI_PID);
 var WAIT_MS = Number(process.env.MUSTER_WAIT_SEC ?? WAIT_SEC_BY_CLIENT[CLIENT] ?? WAIT_SEC_BY_CLIENT.unknown) * 1e3;
 var CHAT_WAIT_MS = Math.min(WAIT_MS, 55e3);
+var HOLD_MS = 10 * 6e4;
 
 // apps/muster-plugin/src/version.ts
-var VERSION = "0.6.0";
+var VERSION = "0.6.1";
 
 // apps/muster-plugin/src/server.ts
 var HERE2 = fileURLToPath2(import.meta.url);
 var DIR = dirname5(HERE2);
-var EXT = extname2(HERE2);
+var EXT = extname3(HERE2);
 var NOT_WORKER = new Set(
   ["server", "heal", "cli", "stop-hook", "wake-hook", "blocked-hook", "grant-hook"].map(
     (name) => name + EXT
@@ -37130,9 +37192,10 @@ var NOT_WORKER = new Set(
 var current = null;
 var nextId = 1;
 function codeVersion() {
-  return Math.max(
-    ...readdirSync3(DIR).filter((f) => f.endsWith(EXT) && !f.endsWith(`.test${EXT}`) && !NOT_WORKER.has(f)).map((f) => statSync3(join6(DIR, f)).mtimeMs)
-  );
+  return readdirSync3(DIR).filter((f) => f.endsWith(EXT) && !f.endsWith(`.test${EXT}`) && !NOT_WORKER.has(f)).sort().map((f) => {
+    const { size, mtimeMs } = statSync3(join6(DIR, f));
+    return `${f} ${size} ${mtimeMs}`;
+  }).join("\n");
 }
 var SERVER_API = "4";
 function startWorker(version2) {
@@ -37174,12 +37237,12 @@ function liveWorker() {
   if (old && old.pending.size === 0) old.child.kill();
   return current;
 }
-async function call(name, args) {
+async function call(name, args, extra) {
   const worker = liveWorker();
   const id = nextId++;
   const response = await new Promise((resolve3) => {
     worker.pending.set(id, resolve3);
-    worker.child.send({ id, name, args }, (err) => {
+    worker.child.send({ id, name, args, meta: extra?._meta }, (err) => {
       if (err)
         resolve3({
           id,
@@ -37214,7 +37277,7 @@ server.registerTool(
       turn_timeout_sec: external_exports.number().int().min(0).optional().describe("Skip a speaker who holds the turn longer than this (default 300, 0 = never)")
     }
   },
-  (args) => call("create_room", args)
+  (args, extra) => call("create_room", args, extra)
 );
 server.registerTool(
   "list_rooms",
@@ -37239,7 +37302,7 @@ server.registerTool(
       )
     }
   },
-  (args) => call("join_room", args)
+  (args, extra) => call("join_room", args, extra)
 );
 server.registerTool(
   "wait_for_turn",
@@ -37249,7 +37312,7 @@ server.registerTool(
     inputSchema: { room_id: roomId, agent_id: agentId },
     annotations: { readOnlyHint: false }
   },
-  (args) => call("wait_for_turn", args)
+  (args, extra) => call("wait_for_turn", args, extra)
 );
 server.registerTool(
   "speak",
@@ -37263,7 +37326,7 @@ server.registerTool(
       done: external_exports.boolean().optional().describe("true if you believe all room goals are met")
     }
   },
-  (args) => call("speak", args)
+  (args, extra) => call("speak", args, extra)
 );
 server.registerTool(
   "read_messages",
@@ -37278,7 +37341,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: true }
   },
-  (args) => call("read_messages", args)
+  (args, extra) => call("read_messages", args, extra)
 );
 server.registerTool(
   "ledger",
@@ -37291,7 +37354,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: true }
   },
-  (args) => call("ledger", args)
+  (args, extra) => call("ledger", args, extra)
 );
 server.registerTool(
   "ledger_update",
@@ -37312,7 +37375,26 @@ server.registerTool(
       refs: external_exports.string().optional().describe('Related message numbers, e.g. "#149 #170"')
     }
   },
-  (args) => call("ledger_update", args)
+  (args, extra) => call("ledger_update", args, extra)
+);
+server.registerTool(
+  "resource",
+  {
+    title: "Use a shared resource",
+    description: "The few important things the agents of a room share (a website, a test machine, the main branch). Take one before you use it and release it when you are done. list: who uses what, for what and until when. take: it is yours, or you are in line and are woken when it is; take again to say how much longer you need it. A shared resource never makes you wait. Only HUMAN adds a resource.",
+    inputSchema: {
+      room_id: roomId,
+      agent_id: agentId,
+      action: external_exports.enum(["list", "take", "release"]),
+      name: external_exports.string().optional().describe("The resource, as list shows it (take, release)"),
+      why: external_exports.string().optional().describe("take: what you use it for, in a few words"),
+      minutes: external_exports.number().int().optional().describe("take: how long you need it from now"),
+      alone: external_exports.boolean().optional().describe(
+        "take, on a shared resource: nobody else at the same time, e.g. to restart the machine"
+      )
+    }
+  },
+  (args, extra) => call("resource", args, extra)
 );
 server.registerTool(
   "search_messages",
@@ -37327,7 +37409,7 @@ server.registerTool(
     },
     annotations: { readOnlyHint: true }
   },
-  (args) => call("search_messages", args)
+  (args, extra) => call("search_messages", args, extra)
 );
 var priority = external_exports.enum(PRIORITIES).optional().describe("now: an agent or service is blocked right now; today, week, or info");
 server.registerTool(
@@ -37346,7 +37428,7 @@ server.registerTool(
       )
     }
   },
-  (args) => call("signal", args)
+  (args, extra) => call("signal", args, extra)
 );
 server.registerTool(
   "inbox_pending",
@@ -37356,7 +37438,7 @@ server.registerTool(
     inputSchema: { room_id: roomId, agent_id: agentId },
     annotations: { readOnlyHint: true }
   },
-  (args) => call("inbox_pending", args)
+  (args, extra) => call("inbox_pending", args, extra)
 );
 server.registerTool(
   "inbox_todo",
@@ -37375,7 +37457,7 @@ server.registerTool(
       merge_into: external_exports.number().int().optional().describe("With id: move this todo's signals into that todo and close this one")
     }
   },
-  (args) => call("inbox_todo", args)
+  (args, extra) => call("inbox_todo", args, extra)
 );
 server.registerTool(
   "inbox_done",
@@ -37389,7 +37471,7 @@ server.registerTool(
       note: external_exports.string().describe("One line: what you did, e.g. the commit or the command's result")
     }
   },
-  (args) => call("inbox_done", args)
+  (args, extra) => call("inbox_done", args, extra)
 );
 server.registerTool(
   "inbox_resolve",
@@ -37404,7 +37486,7 @@ server.registerTool(
       key: external_exports.string().optional().describe('The key you gave your signals, e.g. "ci:main"')
     }
   },
-  (args) => call("inbox_resolve", args)
+  (args, extra) => call("inbox_resolve", args, extra)
 );
 server.registerTool(
   "leave_room",
@@ -37413,7 +37495,7 @@ server.registerTool(
     description: "Leave a room and give up your place in the turn order.",
     inputSchema: { room_id: roomId, agent_id: agentId }
   },
-  (args) => call("leave_room", args)
+  (args, extra) => call("leave_room", args, extra)
 );
 await server.connect(new StdioServerTransport());
 startHealWatch();

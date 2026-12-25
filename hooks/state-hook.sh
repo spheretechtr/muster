@@ -46,4 +46,9 @@ fi
 if [ -n "$fwd" ]; then
   printf '%s' "$payload" | node --disable-warning=ExperimentalWarning "$(dirname "$0")/../dist/ask-hook.js" >/dev/null 2>&1 &
 fi
+# The agent's own requests in the owner's Inbox (prompt-hook.js): while the session is marked, the owner's prompt gets
+# the list, so the agent closes the one it settles. Not detached: its output is this hook's.
+if [ "$evt" = UserPromptSubmit ] && [ -e "$home/waiting/$sid" ]; then
+  printf '%s' "$payload" | node --disable-warning=ExperimentalWarning "$(dirname "$0")/../dist/prompt-hook.js" 2>/dev/null
+fi
 exit 0

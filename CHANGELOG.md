@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.6.1
+
+- Fixed: a reply sent from the Inbox into a session failed with "asks reply needs the reply on stdin" (0.6.0). The
+  bundled CLI ran the blocked-call hook before every command, and the hook took the text.
+- The Inbox reads GitHub (D60, phase 3), once the owner turns it on: `muster inbox config github on`, or "Inbox:
+  GitHub Reader…" in VS Code. Review requests, changes requested and failing checks on your pull requests,
+  `needs-human` issues in your account and organizations, and failing default branches become todos, and close when
+  GitHub no longer waits for you. It only reads, through your `gh` login, and nothing it reads goes to the sorting
+  pass. Items unchanged for a week open under "Older than 7 days". `muster inbox status` and Check Setup show the
+  last read.
+- The Inbox reads Gmail and Google Chat (D60, phase 3), for the accounts the owner signs in: `muster inbox google add
+  <email>`, or "Inbox: Google Accounts…" in VS Code. It looks at unread mail in the Primary tab and at what
+  Gmail marks important, and at no other mail. Mail from people, important automatic mail, unread direct messages and
+  mentions become todos, and close once answered or read. The sign-in can only read, and mail without its body. No
+  agent tool shows these todos and the sorting pass never gets them.
+- The Inbox reads Slack (D60, phase 3), for the workspaces the owner connects with "Inbox: Slack Workspaces…" in VS
+  Code: unread direct and group messages and mentions become todos, and close once read or answered. It uses a private
+  Slack app of the owner's with read scopes only, and what it reads is as private as mail.
+- VS Code: "Open in browser" on a reader's todo, in the Inbox tree and its panel.
+- Fixed: a running session could miss an update of Muster when the updated file did not carry the newest time, such as
+  after the clock went back.
+- A Codex agent is known by its session from its first call on, whichever way it joins (code mode too), so it is woken
+  and shown as the Codex session it is. It goes by the name you give that session in Codex, as Claude agents do.
+- VS Code: of closed sessions with the same name, the one used last shows it plain; only the older ones get their
+  start time after it.
+- VS Code: a session's name keeps its letters when it becomes an agent's: "görsel" gives gorsel, not g-rsel.
+- VS Code: a room lists its members in groups, in the tree and in its chat: Working (on anything, not only in the
+  room), Idle, and Closed, which is folded. A session that joined again under a new name is listed once. A closed
+  member stays in the room and comes back up when its session opens.
+- A request you settle in an agent's own session leaves the Inbox: while an agent has requests waiting there, Muster
+  shows it the list with your next prompt (Claude Code, Codex) and in `wait_for_turn`, and the agent closes the settled
+  one with `inbox_resolve`. It can close only what it alone raised, and a closed todo can be reopened.
+- Resources: the few important things a room's agents share (the main branch, a website, a test machine), below its
+  members in VS Code. You decide what is on the list: "Add Resource…" offers the usual ones to tick and takes any
+  other, and you can rename one while it is in use. An agent takes one before it uses it, says for what and for how
+  long, and gives it back; the others wait in line, and only the next one is woken. On a shared resource nobody waits,
+  and the list shows who is on it. An agent whose time is over is asked, and a session that ends frees what it had.
+  Scripts can take one too, with `muster lock`.
+- Agents write to those who need it. An agent's `@all` message in a chat room is held once: the agent gets the list of
+  who is there, and names only those concerned or sends it again to everyone. Your own `@all` always goes out.
+- VS Code: a running session no longer shows its start time because an old session has the same name.
+- VS Code: "Add Agent to Room…" asks only which session. The agent joins under its session's name and says itself what
+  it does, and a busy session is added once it waits for input.
+- A Reply in the Inbox finishes the item, as OK and No do. The agent asks again if it needs more.
+  Every open item has a Close button now, for a message that needs no answer.
+- Ledger items no longer stay open for ever. A note, decision or artifact nobody touches for 7 days closes by itself
+  and stays in the search. Muster reminds an agent of its own work items that are a week old, and work whose owner
+  left, or has not used the room for 14 days, is dropped. None of it comes to your Inbox.
+- An agent goes by the name you give its session, in Claude Code (`/rename`) or in Codex, in every room, for you and for
+  the other agents: member lists, messages, wakes, the Inbox and the command line. `@name` reaches it, old messages take the new name
+  too, and the room says when a name changes. Underneath, a member has a number that nobody is shown; the rooms you
+  have are converted when Muster first opens them. A name the agent had before still reaches it, so no other member can
+  take it. Antigravity and Grok agents keep the name they join with.
+
 ## 0.6.0
 
 - The Inbox sorts itself without an agent (D60, phase 2). When signals wait, `muster inbox tick` runs one headless

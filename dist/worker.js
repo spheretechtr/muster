@@ -1,21 +1,21 @@
 import{createRequire}from'module';const require=createRequire(import.meta.url);
 
 // apps/muster-plugin/src/store.ts
-import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+import { DatabaseSync as DatabaseSync3 } from "node:sqlite";
 import { randomBytes as randomBytes3 } from "node:crypto";
-import { mkdirSync as mkdirSync2, readFileSync, renameSync as renameSync3, writeFileSync } from "node:fs";
-import { dirname as dirname3, join as join4 } from "node:path";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync3, writeFileSync } from "node:fs";
+import { dirname as dirname3, join as join5 } from "node:path";
 
 // apps/muster-plugin/src/home.ts
 import { closeSync, existsSync as existsSync2, mkdirSync, openSync, realpathSync as realpathSync2, renameSync as renameSync2 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename, dirname, join as join2, resolve, sep } from "node:path";
+import { basename as basename2, dirname, join as join2, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // apps/muster-plugin/src/hook-base.ts
 import { appendFileSync, chmodSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, extname, join } from "node:path";
 var musterHome = () => process.env.MUSTER_HOME ?? join(homedir(), ".muster");
 function tighten(path, mode) {
   try {
@@ -27,7 +27,7 @@ function tighten(path, mode) {
 // apps/muster-plugin/src/home.ts
 var dbPath = () => join2(musterHome(), "rooms.db");
 function mayTightenFolder(dir, home = homedir2()) {
-  if (basename(resolve(dir)) !== ".muster") return false;
+  if (basename2(resolve(dir)) !== ".muster") return false;
   try {
     const real = realpathSync2(dir);
     const user = realpathSync2(home);
@@ -54,6 +54,8 @@ function preparePrivateDb(path) {
 function tightenDb(path) {
   for (const f of [path, `${path}-wal`, `${path}-shm`]) tighten(f, 384);
 }
+var claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join2(homedir2(), ".claude");
+var codexDir = () => process.env.CODEX_HOME || join2(homedir2(), ".codex");
 
 // apps/muster-plugin/src/lock.ts
 var LOCK_STALE_MS = 6e4;
@@ -75,10 +77,13 @@ var Locks = class {
     this.now = opts.now;
     this.alive = opts.alive ?? processAlive;
   }
-  /** Queues a ticket for the lock; tryAcquire takes the lock when it is the ticket's turn. */
-  enqueue(name, input) {
+  checkName(name) {
     if (!LOCK_NAME.test(name))
       throw new Error(`Invalid lock name "${name}": use 1-40 letters, digits, ".", "_" or "-".`);
+  }
+  /** Queues a ticket for the lock; tryAcquire takes the lock when it is the ticket's turn. */
+  enqueue(name, input) {
+    this.checkName(name);
     const now = this.now();
     const { lastInsertRowid } = this.db.prepare(
       "INSERT INTO locks (name, who, why, pid, queued_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)"
@@ -96,17 +101,26 @@ var Locks = class {
       const now = this.now();
       this.db.prepare("UPDATE locks SET heartbeat_at = ? WHERE id = ?").run(now, id);
       const lock = this.view(mine.name);
-      if (!lock.holder) {
-        const first = lock.waiters.find(
-          (t) => t.id === id || now - t.heartbeat_at <= LOCK_STALE_MS
-        );
-        if (first?.id === id) {
-          this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(now, id);
-          return { acquired: true, lock: this.view(mine.name) };
-        }
+      if (this.may(mine, lock)) {
+        this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(now, id);
+        return { acquired: true, lock: this.view(mine.name) };
       }
-      return { acquired: lock.holder?.id === id, lock };
+      return { acquired: lock.holders.some((t) => t.id === id), lock };
     });
+  }
+  /**
+   * Whether a waiting ticket's turn has come: nobody holds the lock and nobody is in line before it. On a shared
+   * resource only a ticket that wants it alone, on it or before this one in line, stands in the way.
+   */
+  may(ticket, lock) {
+    const now = this.now();
+    if (!lock.waiters.some((t) => t.id === ticket.id)) return false;
+    const before = lock.waiters.filter(
+      // an agent in line does not poll; a command that stopped polling is passed over
+      (t) => t.id < ticket.id && (t.agent_id || now - t.heartbeat_at <= LOCK_STALE_MS)
+    );
+    const others = [...lock.holders, ...before];
+    return !others.some((t) => !lock.shared || ticket.alone || t.alone);
   }
   /** Records that the ticket's process still runs; false when the ticket is gone. */
   heartbeat(id) {
@@ -141,9 +155,14 @@ var Locks = class {
       this.release(t.id);
       return false;
     });
+    const holders = live.filter((t) => t.acquired_at !== null);
     return {
       name,
-      holder: live.find((t) => t.acquired_at !== null) ?? null,
+      holder: holders[0] ?? null,
+      holders,
+      shared: Boolean(
+        this.db.prepare("SELECT 1 FROM resources WHERE name = ? AND shared = 1").get(name)
+      ),
       waiters: live.filter((t) => t.acquired_at === null)
     };
   }
@@ -162,6 +181,301 @@ var Locks = class {
     }
   }
 };
+function age(ms) {
+  const s = Math.max(0, Math.floor(ms / 1e3));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+}
+
+// apps/muster-plugin/src/resources.ts
+import { randomInt } from "node:crypto";
+var RESOURCES_SCHEMA = `
+CREATE TABLE IF NOT EXISTS resources (
+  name       TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  room_id    TEXT NOT NULL,
+  shared     INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  former     TEXT NOT NULL DEFAULT ''
+);
+`;
+var RESOURCES_MIGRATION = "ALTER TABLE resources ADD COLUMN former TEXT NOT NULL DEFAULT ''";
+var RESOURCES_SENDER = "resources";
+var MAX_MINUTES = 24 * 60;
+var SHARED_DROP_MS = 2 * 60 * 6e4;
+var fold = (s) => s.replace(/[ıİ]/g, "i").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+var clip = (s) => {
+  const line = s.replace(/\s+/g, " ").trim();
+  return line.length > 120 ? `${line.slice(0, 119)}\u2026` : line;
+};
+var Resources = class {
+  db;
+  locks;
+  now;
+  tx;
+  tell;
+  constructor(db, opts) {
+    this.db = db;
+    this.locks = opts.locks;
+    this.now = opts.now;
+    this.tx = opts.tx;
+    this.tell = opts.tell;
+  }
+  /** Puts a resource on a room's list (HUMAN's). lock: the lock name a script takes for it. Returns its id. */
+  add(input) {
+    const title = clip(input.title);
+    if (!title) throw new Error("Give the resource a name.");
+    if (input.lock) this.locks.checkName(input.lock);
+    return this.tx(() => {
+      this.checkTitle(title);
+      const rows = this.rows();
+      if (input.lock && rows.some((r) => r.name === input.lock))
+        throw new Error(`The lock ${input.lock} is on a list already.`);
+      let name = input.lock ?? "";
+      while (!name || !input.lock && rows.some((r) => r.name === name))
+        name = `r${randomInt(1e7, 1e8)}`;
+      this.db.prepare(
+        "INSERT INTO resources (name, title, room_id, shared, created_at) VALUES (?, ?, ?, ?, ?)"
+      ).run(name, title, input.room_id, input.shared ? 1 : 0, this.now());
+      return name;
+    });
+  }
+  /** Gives a resource another title (HUMAN's); who is on it stays, and its older titles still find it. */
+  rename(which, to) {
+    const title = clip(to);
+    if (!title) throw new Error("Give the resource a name.");
+    this.tx(() => {
+      const resource = this.need(which);
+      this.checkTitle(title, resource.name);
+      const former = [.../* @__PURE__ */ new Set([...resource.former, resource.title])].filter((t) => t !== title);
+      this.db.prepare("UPDATE resources SET title = ?, former = ? WHERE name = ?").run(title, former.join("\n"), resource.name);
+    });
+  }
+  /** Takes a resource off the list (HUMAN's); refused while it is in use. */
+  remove(which) {
+    this.tx(() => {
+      const resource = this.need(which);
+      const { users, waiting } = this.view(resource);
+      if (users.length || waiting.length)
+        throw new Error(`${resource.title} is in use; free it first, or wait until it is free.`);
+      this.db.prepare("DELETE FROM resources WHERE name = ?").run(resource.name);
+    });
+  }
+  /** The resource that a text means: its id, its title, or a title it had. */
+  find(which, roomId) {
+    return this.match(this.rows(roomId), which);
+  }
+  match(rows, which) {
+    const text = fold(which);
+    return rows.find((r) => r.name === which) ?? rows.find((r) => fold(r.title) === text) ?? rows.find((r) => r.former.some((t) => fold(t) === text));
+  }
+  checkTitle(title, self = "") {
+    const other = this.rows().find((r) => r.name !== self && fold(r.title) === fold(title));
+    if (other) throw new Error(`There is a resource "${other.title}" already.`);
+  }
+  /** The room's resources, in the order they were added; every room's without one. */
+  list(roomId) {
+    const rows = this.rows(roomId);
+    return rows.length ? this.tx(() => rows.map((r) => this.view(r))) : [];
+  }
+  /**
+   * Takes the resource for the agent, or puts it in line. Again by the same agent: the time counts from now, which is
+   * how it says that it needs longer.
+   */
+  take(which, input) {
+    const minutes = Math.trunc(input.minutes);
+    if (!(minutes >= 1 && minutes <= MAX_MINUTES))
+      throw new Error(`Say for how many minutes: 1 to ${MAX_MINUTES}.`);
+    if (!input.why.trim()) throw new Error("Say in a few words what you use it for.");
+    return this.tx(() => {
+      const resource = this.need(which, input.room_id);
+      const { name, title } = resource;
+      const now = this.now();
+      const lock = this.locks.view(name);
+      const held2 = lock.holders.find((t) => t.agent_id === input.agent);
+      const mine = held2 ?? lock.waiters.find((t) => t.agent_id === input.agent);
+      const alone = input.alone ?? Boolean(mine?.alone);
+      if (held2 && alone && !held2.alone && lock.holders.length > 1)
+        throw new Error(
+          `Others are on ${title} too. Release it, then take it again with alone: you get it when they are done.`
+        );
+      const forMs = minutes * 6e4 + (held2 ? now - held2.acquired_at : 0);
+      if (mine)
+        this.db.prepare(
+          "UPDATE locks SET why = ?, pid = ?, for_ms = ?, asked_at = NULL, alone = ? WHERE id = ?"
+        ).run(clip(input.why), input.pid, forMs, alone ? 1 : 0, mine.id);
+      else
+        this.db.prepare(
+          `INSERT INTO locks (name, who, why, pid, queued_at, heartbeat_at, agent_id, room_id, for_ms, alone)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          name,
+          input.agent,
+          clip(input.why),
+          input.pid,
+          now,
+          now,
+          input.agent,
+          input.room_id,
+          forMs,
+          alone ? 1 : 0
+        );
+      this.grant(resource, input.agent);
+      const view = this.locks.view(name);
+      return {
+        yours: view.holders.some((t) => t.agent_id === input.agent),
+        resource: this.view(resource)
+      };
+    });
+  }
+  /** The agent is done with the resource, or leaves its line. False when it was neither on it nor in line. */
+  release(which, agent) {
+    return this.tx(() => {
+      const resource = this.need(which);
+      const lock = this.locks.view(resource.name);
+      const mine = [...lock.holders, ...lock.waiters].filter((t) => t.agent_id === agent);
+      for (const t of mine) this.locks.release(t.id);
+      this.grant(resource);
+      return mine.length > 0;
+    });
+  }
+  /** HUMAN takes the resource from everyone on it; the agents among them are told. Returns who was on it. */
+  free(which) {
+    return this.tx(() => {
+      const resource = this.need(which);
+      const { holders } = this.locks.view(resource.name);
+      for (const t of holders) {
+        this.locks.release(t.id);
+        if (t.agent_id)
+          this.tell(
+            t.room_id,
+            t.agent_id,
+            `HUMAN took ${resource.title} from you. Stop using it; take it again if you still need it.`
+          );
+      }
+      this.grant(resource);
+      return holders.map((t) => t.who);
+    });
+  }
+  /** An agent that leaves its room leaves its resources too. Callers are inside tx. */
+  drop(agent) {
+    this.db.prepare("DELETE FROM locks WHERE agent_id = ?").run(agent);
+  }
+  /** Whether the agent has the resource, so that a script it runs need not wait for it. */
+  holds(name, agent) {
+    return this.tx(() => this.locks.view(name).holders.some((t) => t.agent_id === agent));
+  }
+  /** The resources the agent is on. */
+  heldBy(agent) {
+    if (!this.agentTickets()) return [];
+    return this.rows().flatMap((r) => {
+      const t = this.tx(() => this.locks.view(r.name)).holders.find((h) => h.agent_id === agent);
+      return t ? [{ ...r, why: t.why }] : [];
+    });
+  }
+  /**
+   * Gives free resources to the next in line, and asks an agent whose time is over, once. Runs with every change, with
+   * `muster state --watch` and with every Inbox tick, so a session that ended frees its resource as well.
+   */
+  round() {
+    if (!this.agentTickets()) return;
+    this.tx(() => {
+      const now = this.now();
+      for (const resource of this.rows()) {
+        this.grant(resource);
+        const { holders, waiters } = this.locks.view(resource.name);
+        for (const t of holders) {
+          const until = untilOf(t);
+          if (!t.agent_id || until === null || until > now) continue;
+          if (t.asked_at === null) {
+            this.db.prepare("UPDATE locks SET asked_at = ? WHERE id = ?").run(now, t.id);
+            const next = waiters.length ? ` Waiting for it: ${waiters.map((w) => w.who).join(", ")}.` : "";
+            this.tell(
+              t.room_id,
+              t.agent_id,
+              `Your time on ${resource.title} is over (${t.why}).${next} Done? Release it: ${howTo("release", resource, t.who)}. Still using it? Say for how much longer: ${howTo("take", resource, t.who)}.`
+            );
+          } else if (resource.shared && !t.alone && now - t.asked_at > SHARED_DROP_MS) {
+            this.locks.release(t.id);
+          }
+        }
+        this.grant(resource);
+      }
+    });
+  }
+  /** Whether an agent is on a resource or in line: without one there is nothing to do. */
+  agentTickets() {
+    return Boolean(this.db.prepare("SELECT 1 FROM locks WHERE agent_id != '' LIMIT 1").get());
+  }
+  rows(roomId) {
+    const rows = this.db.prepare("SELECT * FROM resources WHERE ? IS NULL OR room_id = ? ORDER BY created_at, name").all(roomId ?? null, roomId ?? null);
+    return rows.map(({ name, title, room_id, shared, former }) => ({
+      name,
+      title,
+      room_id,
+      shared: Boolean(shared),
+      former: former.split("\n").filter(Boolean)
+    }));
+  }
+  need(which, roomId) {
+    const rows = this.rows(roomId);
+    const found = this.match(rows, which);
+    if (found) return found;
+    const known = rows.map((r) => r.title).join(", ");
+    throw new Error(
+      `There is no resource "${which}"${known ? `; there are: ${known}` : ""}. Only HUMAN adds one. If something important that agents share is missing, ask with one message that mentions @HUMAN.`
+    );
+  }
+  /** Gives the resource to the agents whose turn it is and tells them, except the one that asks right now. */
+  grant(resource, asking = "") {
+    for (; ; ) {
+      const lock = this.locks.view(resource.name);
+      const next = lock.waiters.find((t) => t.agent_id && this.locks.may(t, lock));
+      if (!next) return;
+      this.db.prepare("UPDATE locks SET acquired_at = ? WHERE id = ?").run(this.now(), next.id);
+      if (next.agent_id !== asking)
+        this.tell(
+          next.room_id,
+          next.agent_id,
+          `${resource.title} is yours now (${next.why}). When you are done, release it: ${howTo("release", resource, next.who)}.`
+        );
+    }
+  }
+  /** Callers are inside tx. */
+  view(resource) {
+    const { holders, waiters } = this.locks.view(resource.name);
+    const use = (t) => ({
+      who: t.who,
+      why: t.why,
+      since: t.acquired_at ?? t.queued_at,
+      until: untilOf(t),
+      alone: Boolean(t.alone)
+    });
+    const { name, title, room_id, shared } = resource;
+    return { name, title, room_id, shared, users: holders.map(use), waiting: waiters.map(use) };
+  }
+};
+var untilOf = (t) => t.acquired_at !== null && t.for_ms !== null ? t.acquired_at + t.for_ms : null;
+var howTo = (verb, r, who) => verb === "release" ? `the resource tool, or \`muster resource release "${r.title}" --who ${who}\`` : `the resource tool again, or \`muster resource take "${r.title}" --who ${who} --why "<what>" --minutes <n>\``;
+function describeUse(u, now) {
+  const left = u.until === null ? "" : u.until > now ? `, about ${age(u.until - now)} more` : `, ${age(now - u.until)} over its time`;
+  return `${u.who}${u.why ? ` (${u.why})` : ""} for ${age(now - u.since)}${left}${u.alone ? ", alone" : ""}`;
+}
+function takenMessage({ yours, resource }, now) {
+  const list = formatResources([resource], now);
+  return yours ? `${resource.title} is yours. Release it as soon as you are done; if you need longer, take it again with the new time.
+${list}` : `NOT YOURS YET: ${resource.title} is in use and you are in line. Do not use it now. Go on with other work or end your turn; you are woken when it is yours.
+${list}`;
+}
+function formatResources(list, now) {
+  if (!list.length) return "This room has no resources. Only HUMAN adds one.";
+  return list.flatMap((r) => [
+    `${r.title}${r.shared ? " [shared]" : ""}: ` + (r.users.length ? `used by ${r.users.map((u) => describeUse(u, now)).join("; ")}` : "free"),
+    ...r.waiting.map((u, i) => `  ${i + 1}. in line: ${u.who}${u.why ? ` (${u.why})` : ""}`)
+  ]).join("\n");
+}
 
 // apps/muster-plugin/src/markup.ts
 var INLINE = /(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<![\w@])@([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)|(?<![\w#&])#(\d+)\b|https?:\/\/[^\s<>"'`]+/g;
@@ -229,43 +543,288 @@ function parseMarkup(text) {
   flush();
   return blocks;
 }
+var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
+function mapMentions(text, to) {
+  const inline = (s) => s.replace(
+    INLINE,
+    (whole, _ticks, _code, bold, id) => id !== void 0 ? `@${to(id)}` : bold !== void 0 ? `**${inline(bold)}**` : whole
+  );
+  const mapped = [];
+  let fenced = false;
+  for (const line of text.split("\n")) {
+    const fence = fenced ? /^\s*```\s*$/.test(line) : FENCE.test(line);
+    mapped.push(fenced || fence ? line : inline(line));
+    if (fence) fenced = !fenced;
+  }
+  return mapped.join("\n").replace(LEADING_ID, (whole, id) => whole.replace(`${id}:`, () => `${to(id)}:`));
+}
+
+// apps/muster-plugin/src/names.ts
+import { randomInt as randomInt2 } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join as join3 } from "node:path";
+import { DatabaseSync as DatabaseSync2 } from "node:sqlite";
+var ID = /\bm\d{8}\b/g;
+var CUT_ID = /\bm\d{3,7}…/g;
+var IS_ID = "GLOB 'm[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'";
+var plainIds = () => process.env.MUSTER_PLAIN_IDS === "1";
+var RESERVED_NAMES = /* @__PURE__ */ new Set([
+  "all",
+  "everyone",
+  "human",
+  "system",
+  "resources",
+  "inbox-tick"
+]);
+function newAgentId(db, name) {
+  if (plainIds()) return name;
+  const taken = db.prepare("SELECT 1 FROM members WHERE agent_id = ?");
+  for (; ; ) {
+    const id = `m${randomInt2(1e7, 1e8)}`;
+    if (!taken.get(id)) return id;
+  }
+}
+var formerNames = (m) => m.former ? JSON.parse(m.former) : [];
+var fold2 = (name) => name.toLowerCase().replace(/[._-]+$/, "");
+var goesBy = (m, who) => fold2(m.name) === who;
+var wentBy = (m, who) => formerNames(m).some((n) => fold2(n) === who);
+function findMember(who, members) {
+  const exact = members.find((m) => m.agent_id === who);
+  if (exact) return exact;
+  const low = fold2(who);
+  const here = members.filter((m) => m.active);
+  const left = members.filter((m) => !m.active);
+  for (const group of [here, left]) {
+    const found = group.find((m) => goesBy(m, low)) ?? group.find((m) => wentBy(m, low));
+    if (found) return found;
+  }
+  return void 0;
+}
+var idOf = (who, members) => findMember(who, members)?.agent_id ?? who;
+var toIds = (text, members) => mapMentions(text, (who) => idOf(who, members));
+function reveal(db, text) {
+  if (!/\bm\d{3}/.test(text)) return text;
+  const name = db.prepare("SELECT name FROM members WHERE agent_id = ?");
+  const known = /* @__PURE__ */ new Map();
+  return text.replace(ID, (id) => {
+    if (!known.has(id)) known.set(id, name.get(id)?.name || id);
+    return known.get(id);
+  }).replace(CUT_ID, "\u2026");
+}
+function givenNames(claudeDir2) {
+  const names = /* @__PURE__ */ new Map();
+  const dir = join3(claudeDir2, "sessions");
+  let files = [];
+  try {
+    files = readdirSync(dir).filter((f) => f.endsWith(".json"));
+  } catch {
+  }
+  for (const f of files) {
+    try {
+      const s = JSON.parse(readFileSync(join3(dir, f), "utf8"));
+      if (s.nameSource === "user" && typeof s.name === "string" && typeof s.sessionId === "string")
+        names.set(s.sessionId, s.name);
+    } catch {
+    }
+  }
+  return names;
+}
+var NAME_WORDS = 3;
+function codexNames(codexDir2, sessions) {
+  const names = /* @__PURE__ */ new Map();
+  if (!sessions.length) return names;
+  let db;
+  try {
+    const version = (f) => Number(/^state_(\d+)\.sqlite$/.exec(f)?.[1] ?? 0);
+    const [file] = readdirSync(codexDir2).filter((f) => version(f)).sort((a, b) => version(b) - version(a));
+    if (!file) return names;
+    db = new DatabaseSync2(join3(codexDir2, file), { readOnly: true, timeout: 500 });
+    const thread = db.prepare("SELECT name FROM threads WHERE id = ?");
+    for (const id of sessions) {
+      const name = thread.get(id)?.name?.trim();
+      if (name && name.split(/\s+/).length <= NAME_WORDS) names.set(id, name);
+    }
+  } catch {
+  } finally {
+    db?.close();
+  }
+  return names;
+}
+function sessionNames(db, dirs) {
+  const codex = db.prepare(
+    `SELECT DISTINCT m.session_id AS id FROM members m JOIN rooms r ON r.id = m.room_id
+        WHERE m.active = 1 AND m.client = 'codex' AND m.session_id IS NOT NULL AND r.status = 'open'`
+  ).all();
+  return new Map([
+    ...givenNames(dirs.claude),
+    ...codexNames(
+      dirs.codex,
+      codex.map((m) => m.id)
+    )
+  ]);
+}
+function mentionable(name) {
+  const trim = (s) => s.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, "");
+  const plain = name.normalize("NFKD").replace(new RegExp("\\p{M}", "gu"), "").replace(/ı/g, "i");
+  return trim(trim(plain.replace(/[^A-Za-z0-9._-]+/g, "-")).slice(0, 40));
+}
+function syncNames(db, given, now) {
+  const members = db.prepare(
+    `SELECT m.* FROM members m JOIN rooms r ON r.id = m.room_id
+        WHERE m.active = 1 AND m.session_id IS NOT NULL AND r.status = 'open'`
+  ).all();
+  const inRoom = db.prepare("SELECT * FROM members WHERE room_id = ? AND active = 1");
+  let changed = 0;
+  for (const m of members) {
+    const name = mentionable(given.get(m.session_id) ?? "");
+    if (!name || name === m.name || RESERVED_NAMES.has(name.toLowerCase())) continue;
+    const others = inRoom.all(m.room_id).filter(
+      (o) => o.agent_id !== m.agent_id
+    );
+    if (findMember(name, others)) continue;
+    const former = [.../* @__PURE__ */ new Set([...formerNames(m), m.name])].filter((n) => n !== name);
+    const { changes } = db.prepare(
+      "UPDATE members SET name = ?, former = ? WHERE room_id = ? AND agent_id = ? AND name = ?"
+    ).run(name, JSON.stringify(former), m.room_id, m.agent_id, m.name);
+    if (!changes) continue;
+    changed++;
+    db.prepare(
+      `INSERT INTO messages (room_id, sender, kind, content, done, created_at) VALUES (?, 'system', 'system', ?, 0, ?)`
+    ).run(m.room_id, `${m.name} is now called ${name}.`, now);
+  }
+  return changed;
+}
+var ABOUT = /^((?:▶|⏭) )?([A-Za-z0-9][\w.-]*)(?= (?:joined|is back|left the room|was removed|skipped|dropped L\d))/;
+var SPEAKS_FOR = /^(agent|blocked|ask|session):([A-Za-z0-9][\w.-]*)$/;
+function numberMembers(db) {
+  if (plainIds()) return;
+  const old = `SELECT * FROM members WHERE agent_id NOT ${IS_ID}`;
+  if (!db.prepare(`${old} LIMIT 1`).get()) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const rows = db.prepare(old).all();
+    for (const room of new Set(rows.map((r) => r.room_id)))
+      numberRoom(
+        db,
+        room,
+        rows.filter((r) => r.room_id === room)
+      );
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+function numberRoom(db, room, rows) {
+  const ids = /* @__PURE__ */ new Map();
+  for (const { agent_id: name } of rows) {
+    const numbered = db.prepare(`SELECT * FROM members WHERE room_id = ? AND agent_id ${IS_ID}`).all(room);
+    const known = findMember(name, numbered)?.agent_id;
+    if (known) {
+      db.prepare(
+        `UPDATE members SET (description, last_seen, active, removed, last_poll_at, away, session_id, client, idle_since) =
+           (SELECT description, MAX(last_seen, members.last_seen), active, removed, last_poll_at, away, session_id, client,
+              idle_since FROM members o WHERE o.room_id = ?1 AND o.agent_id = ?2)
+          WHERE room_id = ?1 AND agent_id = ?3`
+      ).run(room, name, known);
+      db.prepare("DELETE FROM members WHERE room_id = ? AND agent_id = ?").run(room, name);
+      ids.set(name.toLowerCase(), known);
+    } else {
+      const id2 = newAgentId(db, name);
+      db.prepare(
+        "UPDATE members SET agent_id = ?, name = ? WHERE room_id = ? AND agent_id = ?"
+      ).run(id2, name, room, name);
+      ids.set(name.toLowerCase(), id2);
+    }
+  }
+  const id = (who) => ids.get(who.toLowerCase()) ?? who;
+  const text = (s) => mapMentions(s, id).replace(/^(\S+)(?= stopped with an error)/, (who) => id(who));
+  const source = (s) => s.replace(SPEAKS_FOR, (_, kind, who) => `${kind}:${id(who)}`);
+  const rewrite = (table, key, columns) => {
+    const names = Object.keys(columns);
+    const all = db.prepare(`SELECT ${[key, ...names].join(", ")} FROM ${table} WHERE room_id = ?`).all(room);
+    const write = db.prepare(
+      `UPDATE ${table} SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE ${key} = ?`
+    );
+    for (const row of all) {
+      const next = names.map((n) => row[n] ? columns[n](row[n]) : row[n]);
+      if (next.some((v, i) => v !== row[names[i]])) write.run(...next, row[key]);
+    }
+  };
+  rewrite("messages", "id", { sender: id, to_agent: id });
+  for (const m of db.prepare("SELECT id, kind, content FROM messages WHERE room_id = ?").all(room)) {
+    const next = m.kind === "system" ? m.content.replace(
+      ABOUT,
+      (_, mark, who) => (mark ?? "") + id(who)
+    ) : mapMentions(m.content, id);
+    if (next !== m.content)
+      db.prepare("UPDATE messages SET content = ? WHERE id = ?").run(next, m.id);
+  }
+  rewrite("ledger", "id", {
+    owner: (s) => id(s.trim()),
+    detail: (s) => s.replace(/^(Dropped by )([\w.-]+)(?=:)/gm, (_, by, who) => by + id(who))
+  });
+  rewrite("signals", "id", {
+    source,
+    text,
+    payload: (s) => s.replace(/"agent":"([\w.-]+)"/, (_, who) => `"agent":"${id(who)}"`)
+  });
+  rewrite("todos", "id", { title: text, agent_id: id, delegate: id, closed_by: id });
+  rewrite("session_asks", "rowid", { agent: id });
+  rewrite("ask_sessions", "session_id", { agent: id });
+  rewrite("answers", "delivery_id", { agent: id });
+  for (const [name, to] of ids) {
+    db.prepare("UPDATE rooms SET current_agent = ? WHERE id = ? AND lower(current_agent) = ?").run(
+      to,
+      room,
+      name
+    );
+    db.prepare(
+      `INSERT INTO delivered (room_id, agent_id, day, tool, chars, calls)
+         SELECT room_id, ?, day, tool, chars, calls FROM delivered WHERE room_id = ? AND lower(agent_id) = ?
+       ON CONFLICT (room_id, agent_id, day, tool) DO UPDATE SET
+         chars = chars + excluded.chars, calls = calls + excluded.calls`
+    ).run(to, room, name);
+    db.prepare("DELETE FROM delivered WHERE room_id = ? AND lower(agent_id) = ?").run(room, name);
+  }
+}
 
 // apps/muster-plugin/src/search.ts
 var MESSAGE_BODY = "new.content";
 var LEDGER_BODY = "new.title || char(10) || new.detail";
-var fold = (sql) => `replace(${sql}, '\u0131', 'i')`;
+var fold3 = (sql) => `replace(${sql}, '\u0131', 'i')`;
 var INDEX = `
 CREATE VIRTUAL TABLE search_index USING fts5(
   room_id UNINDEXED, created_at UNINDEXED, body, tokenize = 'unicode61 remove_diacritics 2'
 );
 CREATE TRIGGER search_messages_ai AFTER INSERT ON messages WHEN new.kind != 'system' BEGIN
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold3(MESSAGE_BODY)});
 END;
 CREATE TRIGGER search_messages_au AFTER UPDATE OF content ON messages WHEN new.kind != 'system' BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2;
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2, new.room_id, new.created_at, ${fold(MESSAGE_BODY)});
+  VALUES (new.id * 2, new.room_id, new.created_at, ${fold3(MESSAGE_BODY)});
 END;
 CREATE TRIGGER search_messages_ad AFTER DELETE ON messages BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2;
 END;
 CREATE TRIGGER search_ledger_ai AFTER INSERT ON ledger BEGIN
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold3(LEDGER_BODY)});
 END;
 CREATE TRIGGER search_ledger_au AFTER UPDATE OF title, detail ON ledger BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
   INSERT INTO search_index (rowid, room_id, created_at, body)
-  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold(LEDGER_BODY)});
+  VALUES (new.id * 2 + 1, new.room_id, new.created_at, ${fold3(LEDGER_BODY)});
 END;
 CREATE TRIGGER search_ledger_ad AFTER DELETE ON ledger BEGIN
   DELETE FROM search_index WHERE rowid = old.id * 2 + 1;
 END;
 INSERT INTO search_index (rowid, room_id, created_at, body)
-  SELECT id * 2, room_id, created_at, ${fold("content")} FROM messages WHERE kind != 'system';
+  SELECT id * 2, room_id, created_at, ${fold3("content")} FROM messages WHERE kind != 'system';
 INSERT INTO search_index (rowid, room_id, created_at, body)
-  SELECT id * 2 + 1, room_id, created_at, ${fold("title || char(10) || detail")} FROM ledger;
+  SELECT id * 2 + 1, room_id, created_at, ${fold3("title || char(10) || detail")} FROM ledger;
 `;
 function ensureSearchIndex(db) {
   const exists = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'search_index'").get();
@@ -280,14 +839,21 @@ function ensureSearchIndex(db) {
     throw err;
   }
 }
-function searchTerms(query) {
-  return foldText(query).split(/\s+/).map((word) => word.replace(/"/g, "")).map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter((word) => /[\p{L}\p{N}]/u.test(word)).map((word) => `"${word}"*`).join(" ");
+function searchTerms(query, named = () => []) {
+  return foldText(query).split(/\s+/).map((word) => word.replace(/"/g, "")).map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter((word) => /[\p{L}\p{N}]/u.test(word)).map((word) => {
+    const ids = named(word);
+    return ids.length ? `("${word}"* OR ${ids.map((id) => `"${id}"`).join(" OR ")})` : `"${word}"*`;
+  }).join(" AND ");
 }
 var foldText = (s) => s.replace(/ı/g, "i");
 var OPEN = "";
 var CLOSE = "";
 function search(db, query, { roomId, limit = 20 } = {}) {
-  const terms = searchTerms(query);
+  const members = db.prepare("SELECT agent_id, name FROM members").all();
+  const terms = searchTerms(
+    query,
+    (word) => members.filter((m) => m.name && foldText(m.name).toLowerCase().startsWith(word.toLowerCase())).filter((m) => m.agent_id !== m.name).map((m) => m.agent_id)
+  );
   if (!terms) return [];
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'search_index'").get())
     throw new Error("Search needs SQLite with FTS5, which the Node.js running Muster lacks.");
@@ -916,6 +1482,11 @@ var roomAskKey = (roomId, messageId) => `${ROOM_ASK_KEY}${roomId}:#${messageId}`
 var ROOM_ASK_TEXT_MAX = 2e3;
 var askTodoTitle = (agent) => `@${agent}: session ask`;
 var ASK_KEY_SQL = "(key >= 'ask:' AND key < 'ask;')";
+var READER_KEY = "reader:";
+var OPEN_READER_KEY = "reader:github:";
+var PRIVATE_READER_SQL = "(key >= 'reader:' AND key < 'reader;' AND NOT (key >= 'reader:github:' AND key < 'reader:github;'))";
+var isPrivateKey = (key) => key.startsWith(ASK_KEY) || key.startsWith(READER_KEY) && !key.startsWith(OPEN_READER_KEY);
+var PRIVATE_KEY_SQL = `(${ASK_KEY_SQL} OR ${PRIVATE_READER_SQL})`;
 function privateRefusal(ref) {
   return `${ref} is private to HUMAN; agents can neither see nor change it.`;
 }
@@ -1395,34 +1966,46 @@ var Todos = class {
     ).all(todoId).map((r) => r.source);
   }
   /**
-   * Whether a todo is private: any of its signals, listed or not, is a session ask (key ask:…). A private todo is
-   * the owner's alone, whatever else the owner merged into it: no agent tool shows or changes it.
+   * Whether a todo is private: any of its signals, listed or not, is a session ask (key ask:…) or came from the
+   * owner's mail or chat (isPrivateKey). A private todo is the owner's alone, whatever else the owner merged into
+   * it: no agent tool shows or changes it.
    */
   isPrivate(todoId) {
     this.todoRow(todoId);
     return Boolean(
-      this.db.prepare(`SELECT 1 FROM signals WHERE todo_id = ? AND ${ASK_KEY_SQL} LIMIT 1`).get(todoId)
+      this.db.prepare(`SELECT 1 FROM signals WHERE todo_id = ? AND ${PRIVATE_KEY_SQL} LIMIT 1`).get(todoId)
     );
   }
-  /** The todos that hold a session ask (isPrivate), as one set. */
+  /** The todos that hold a session ask, as one set. */
+  askIds() {
+    return this.idsWhere(ASK_KEY_SQL);
+  }
+  /** The private todos (isPrivate), as one set. */
   privateIds() {
-    const rows = this.db.prepare(`SELECT DISTINCT todo_id FROM signals WHERE ${ASK_KEY_SQL} AND todo_id IS NOT NULL`).all();
+    return this.idsWhere(PRIVATE_KEY_SQL);
+  }
+  idsWhere(keySql) {
+    const rows = this.db.prepare(`SELECT DISTINCT todo_id FROM signals WHERE ${keySql} AND todo_id IS NOT NULL`).all();
     return new Set(rows.map((r) => r.todo_id));
+  }
+  /** The todos the sorting pass never sees, nor the handover it gets: the private ones and the readers' (list-only). */
+  unsortedIds() {
+    return /* @__PURE__ */ new Set([...this.askIds(), ...this.idsWhere("(key >= 'reader:' AND key < 'reader;')")]);
   }
   /**
    * What the triage agent may see (inbox_pending): the todos that are not done and not private, and the signals
-   * waiting for triage that are not session asks, oldest first.
+   * waiting for triage that are not private, oldest first.
    */
   triageSnapshot() {
     const hidden = this.privateIds();
     return {
       todos: this.list().filter((t) => !hidden.has(t.id)),
-      untriaged: this.untriaged().filter((x) => !x.key.startsWith(ASK_KEY))
+      untriaged: this.untriaged().filter((x) => !isPrivateKey(x.key))
     };
   }
   /**
    * Throws privateRefusal for the first private todo among `todoIds`, else for the first of `signalIds` that is a
-   * session ask or belongs to a private todo; an agent tool calls it before it changes anything.
+   * private one or belongs to a private todo; an agent tool calls it before it changes anything.
    */
   refusePrivate(todoIds, signalIds = []) {
     for (const id of todoIds)
@@ -1430,7 +2013,7 @@ var Todos = class {
     for (const id of signalIds) {
       const signal = this.db.prepare("SELECT key, todo_id FROM signals WHERE id = ?").get(id);
       if (!signal) continue;
-      if (signal.key.startsWith(ASK_KEY) || signal.todo_id !== null && this.isPrivate(signal.todo_id))
+      if (isPrivateKey(signal.key) || signal.todo_id !== null && this.isPrivate(signal.todo_id))
         throw new Error(privateRefusal(`S${id}`));
     }
   }
@@ -1605,7 +2188,7 @@ var Todos = class {
   }
   /** What the sorting pass reads: the open todos other than session asks, most urgent first, and what waits. */
   sortSnapshot() {
-    const hidden = this.privateIds();
+    const hidden = this.unsortedIds();
     const rows = this.list().filter((t) => !hidden.has(t.id));
     const ids = JSON.stringify(rows.map((t) => t.id));
     const sigs = this.db.prepare(
@@ -1635,7 +2218,7 @@ var Todos = class {
   }
   /** What the daily handover counts (sort-pass.ts makeHandover): session asks left out, as from the prompt. */
   handoverFacts(dayAgo, weekAgo) {
-    const hidden = JSON.stringify([...this.privateIds()]);
+    const hidden = JSON.stringify([...this.unsortedIds()]);
     const visible = "id NOT IN (SELECT value FROM json_each(?))";
     const opened = this.db.prepare(`SELECT COUNT(*) AS n FROM todos WHERE created_at >= ? AND ${visible}`).get(dayAgo, hidden).n;
     const closed = this.db.prepare(
@@ -1663,7 +2246,7 @@ var Todos = class {
     const rows = this.db.prepare(
       "SELECT id, owner_set FROM todos WHERE status = 'open' AND updated_at < ? ORDER BY id"
     ).all(cutoff);
-    const hidden = this.privateIds();
+    const hidden = this.askIds();
     const closed = [];
     for (const r of rows) {
       if (r.owner_set || hidden.has(r.id) || this.answerHeld(r.id)) continue;
@@ -1853,7 +2436,7 @@ var Todos = class {
   /** The todos with their newest signals, fetched in one query. */
   views(rows) {
     if (!rows.length) return [];
-    const listed = this.db.prepare(
+    const listed2 = this.db.prepare(
       `SELECT * FROM (
            SELECT id, source, text, room_id, message_id, ledger_id, payload, created_at, todo_id,
                   ROW_NUMBER() OVER (PARTITION BY todo_id ORDER BY created_at DESC, id DESC) AS rank,
@@ -1875,7 +2458,7 @@ var Todos = class {
     }
     const hidden = new Set(sessions.keys());
     const byTodo = /* @__PURE__ */ new Map();
-    for (const s of listed) {
+    for (const s of listed2) {
       const mine = byTodo.get(s.todo_id);
       if (mine) mine.push(s);
       else byTodo.set(s.todo_id, [s]);
@@ -2575,9 +3158,9 @@ var Asks = class {
 };
 
 // apps/muster-plugin/src/grants.ts
-import { basename as basename2, dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
+import { basename as basename3, dirname as dirname2, join as join4, resolve as resolve2 } from "node:path";
 var ONE_SHOT_MAX_AGE_MS = 30 * 6e4;
-var LOCAL_SETTINGS = join3(".claude", "settings.local.json");
+var LOCAL_SETTINGS = join4(".claude", "settings.local.json");
 var Grants = class {
   db;
   now;
@@ -2693,9 +3276,12 @@ var LEDGER_ORDER = [
   "done",
   "dropped"
 ];
+var LEDGER_RECORDS = ["note", "decision", "artifact"];
+var LEDGER_STALE_MS = 7 * 864e5;
+var LEDGER_OWNER_GONE_MS = 14 * 864e5;
 var LEDGER_RECENT_MS = 7 * 864e5;
 var AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
-var RESERVED_IDS = /* @__PURE__ */ new Set(["human", "system", TICK_SENDER]);
+var RESERVED_IDS = /* @__PURE__ */ new Set(["human", "system", RESOURCES_SENDER, TICK_SENDER]);
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS rooms (
   id               TEXT PRIMARY KEY,
@@ -2773,7 +3359,15 @@ var MIGRATIONS = [
   "ALTER TABLE members ADD COLUMN idle_since INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE members ADD COLUMN removed INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'",
-  "ALTER TABLE messages ADD COLUMN to_agent TEXT NOT NULL DEFAULT ''"
+  "ALTER TABLE messages ADD COLUMN to_agent TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE members ADD COLUMN name TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE members ADD COLUMN former TEXT NOT NULL DEFAULT ''",
+  // a lock an agent took itself (resources.ts)
+  "ALTER TABLE locks ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE locks ADD COLUMN room_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE locks ADD COLUMN for_ms INTEGER",
+  "ALTER TABLE locks ADD COLUMN asked_at INTEGER",
+  "ALTER TABLE locks ADD COLUMN alone INTEGER NOT NULL DEFAULT 0"
 ];
 var sleep = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
 var RoomStore = class {
@@ -2782,6 +3376,8 @@ var RoomStore = class {
   awayGraceMs;
   /** Named locks, such as main for landing a branch (lock.ts). */
   locks;
+  /** What the agents of a room share: who uses it, and who is in line (resources.ts). */
+  resources;
   /** The Inbox: signals and the todos triaged from them (todos.ts). */
   todos;
   /** Allow rules the Inbox wrote for blocked calls (grants.ts); its table is part of the Inbox schema. */
@@ -2795,13 +3391,14 @@ var RoomStore = class {
   constructor(path = dbPath(), opts = {}) {
     preparePrivateDb(path);
     this.home = dirname3(path);
-    this.db = new DatabaseSync2(path);
+    this.db = new DatabaseSync3(path);
     this.db.exec(
       `PRAGMA busy_timeout = ${Math.trunc(opts.busyTimeoutMs ?? 5e3)}; PRAGMA journal_mode = WAL;`
     );
     tightenDb(path);
     this.db.exec(SCHEMA);
-    for (const sql of MIGRATIONS) {
+    this.db.exec(RESOURCES_SCHEMA);
+    for (const sql of [...MIGRATIONS, RESOURCES_MIGRATION]) {
       try {
         this.db.exec(sql);
       } catch (err) {
@@ -2813,6 +3410,12 @@ var RoomStore = class {
     this.now = opts.now ?? Date.now;
     this.awayGraceMs = opts.awayGraceMs ?? 9e4;
     this.locks = new Locks(this.db, { now: this.now, alive: opts.alive });
+    this.resources = new Resources(this.db, {
+      locks: this.locks,
+      now: this.now,
+      tx: (fn) => this.tx(fn),
+      tell: (roomId, agent, text) => void this.post(roomId, RESOURCES_SENDER, "agent", text, false, agent)
+    });
     ensureSearchIndex(this.db);
     this.db.exec(DELIVERED_SCHEMA);
     this.todos = new Todos(this.db, { now: this.now });
@@ -2826,6 +3429,7 @@ var RoomStore = class {
     this.grants = new Grants(this.db, { now: this.now });
     this.asks = new Asks(this.db, { now: this.now });
     this.answers = new Answers(this.db, { now: this.now });
+    numberMembers(this.db);
   }
   createRoom(input) {
     const id = `${slug(input.name)}-${randomBytes3(3).toString("hex")}`;
@@ -2876,24 +3480,49 @@ var RoomStore = class {
   members(roomId) {
     return this.db.prepare("SELECT * FROM members WHERE room_id = ? AND active = 1 ORDER BY seq").all(roomId);
   }
+  /** The id of the room's member that `who` means (the methods below take either), by a name it has or had; `who` itself when it means nobody. */
+  agentId(roomId, who) {
+    return idOf(who, this.everyone(roomId));
+  }
+  /** Everyone who was ever in the room, the latest first. */
+  everyone(roomId) {
+    return this.db.prepare("SELECT * FROM members WHERE room_id = ? ORDER BY seq DESC").all(roomId);
+  }
+  /** A text as anyone outside this database may see it: with agents' names for their ids (names.ts). */
+  reveal(text) {
+    return reveal(this.db, text);
+  }
+  /** Notes the session and client a member runs in; its Stop hook does it again when a turn ends (session.ts). */
+  noteSession(roomId, agentId, sessionId, client) {
+    this.db.prepare(
+      `UPDATE members SET session_id = ?, client = ?
+          WHERE room_id = ? AND agent_id = ? AND active = 1 AND session_id IS NOT ?`
+    ).run(sessionId, client, roomId, agentId, sessionId);
+  }
+  sessionNames = () => sessionNames(this.db, { claude: claudeDir(), codex: codexDir() });
+  /** Gives the members the names the owner gave their sessions (names.ts); how many changed. */
+  syncNames(given = this.sessionNames()) {
+    return this.tx(() => syncNames(this.db, given, this.now()));
+  }
   messages(roomId, afterId = 0) {
     return this.db.prepare("SELECT * FROM messages WHERE room_id = ? AND id > ? ORDER BY id").all(roomId, afterId);
   }
   /** role: as given; on a rejoin without one the member keeps its role, a new member is a plain member. */
-  join(roomId, agentId, description, role) {
+  join(roomId, name, description, role) {
     if (role === "steward")
       throw new Error(
         "The steward role was removed (D60): join as a member. Agents address each other with @agent-id, and ask HUMAN with the signal tool or a message that mentions @HUMAN."
       );
-    if (!AGENT_ID.test(agentId) || RESERVED_IDS.has(agentId.toLowerCase())) {
+    if (!AGENT_ID.test(name) || RESERVED_IDS.has(name.toLowerCase())) {
       throw new Error(
-        `Invalid agent_id "${agentId}": use 1-40 letters, digits, ".", "_" or "-" (not "human", "system" or "${TICK_SENDER}").`
+        `Invalid agent_id "${name}": use 1-40 letters, digits, ".", "_" or "-" (not "human", "system" or "${TICK_SENDER}").`
       );
     }
     return this.tx(() => {
       const room = this.getRoom(roomId);
       if (room.status !== "open") throw new Error(`Room "${roomId}" is ${room.status}.`);
-      const existing = this.member(roomId, agentId);
+      const existing = findMember(name, this.everyone(roomId));
+      const agentId = existing?.agent_id ?? newAgentId(this.db, name);
       const rejoined = existing?.active === 1;
       const nextRole = role ?? (rejoined ? existing.role : "member");
       if (nextRole === "triage") {
@@ -2915,20 +3544,26 @@ var RoomStore = class {
       } else {
         const { maxSeq } = this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM members WHERE room_id = ?").get(roomId);
         this.db.prepare(
-          `INSERT INTO members (room_id, agent_id, description, seq, active, joined_at, last_poll_at, away, role)
-             VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?)
-             ON CONFLICT (room_id, agent_id) DO UPDATE SET
+          `INSERT INTO members (room_id, agent_id, name, description, seq, active, joined_at, last_poll_at, away, role)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0, ?)
+             ON CONFLICT (room_id, agent_id) DO UPDATE SET name = excluded.name,
                description = excluded.description, seq = excluded.seq, active = 1, removed = 0,
                joined_at = excluded.joined_at, last_poll_at = excluded.last_poll_at, away = 0,
                role = excluded.role, session_id = NULL, client = NULL`
-        ).run(roomId, agentId, description, maxSeq + 1, this.now(), this.now(), nextRole);
+        ).run(roomId, agentId, name, description, maxSeq + 1, this.now(), this.now(), nextRole);
         const as = nextRole === "triage" ? " as the triage agent" : "";
         this.post(roomId, "system", "system", `${agentId} joined${as}: ${description}`);
       }
       this.tick(roomId);
       const history = this.messages(roomId);
       this.markSeen(roomId, agentId, history.at(-1)?.id ?? 0);
-      return { room: this.getRoom(roomId), members: this.members(roomId), history, rejoined };
+      return {
+        agent_id: agentId,
+        room: this.getRoom(roomId),
+        members: this.members(roomId),
+        history,
+        rejoined
+      };
     });
   }
   /**
@@ -2936,6 +3571,7 @@ var RoomStore = class {
    * away) and skips a speaker who is away or whose turn has timed out.
    */
   peek(roomId, agentId) {
+    agentId = this.agentId(roomId, agentId);
     return this.tx(() => {
       const me = this.requireMember(roomId, agentId);
       this.db.prepare("UPDATE members SET last_poll_at = ?, away = 0 WHERE room_id = ? AND agent_id = ?").run(this.now(), roomId, agentId);
@@ -2966,6 +3602,7 @@ var RoomStore = class {
    */
   async waitForTurn(roomId, agentId, { timeoutMs = 45e3, pollMs = 1e3 } = {}) {
     const deadline = Date.now() + timeoutMs;
+    agentId = this.agentId(roomId, agentId);
     let state = this.peek(roomId, agentId);
     const done = () => state.status !== "open" || this.unseenWakeup(roomId, agentId) || state.mode === "turns" && state.yourTurn;
     while (!done() && Date.now() < deadline) {
@@ -3022,6 +3659,50 @@ var RoomStore = class {
     const rank = (s) => LEDGER_ORDER.indexOf(s);
     return items.sort((a, b) => rank(a.status) - rank(b.status));
   }
+  /** Open work items that nobody has touched for LEDGER_STALE_MS, in open rooms, oldest change first. */
+  staleLedger() {
+    return this.db.prepare(
+      `SELECT l.* FROM ledger l JOIN rooms r ON r.id = l.room_id
+          WHERE r.status = 'open' AND l.status IN ('open', 'doing') AND l.updated_at < ?
+          ORDER BY l.updated_at, l.id`
+    ).all(this.now() - LEDGER_STALE_MS);
+  }
+  /** An agent's own work items that need a word from it: finished, dropped or still going. */
+  ownStaleLedger(roomId, agent) {
+    return this.staleLedger().filter(
+      (l) => l.room_id === roomId && !LEDGER_RECORDS.includes(l.kind) && this.sameAgent(l.owner.trim(), agent)
+    );
+  }
+  /**
+   * Keeps the ledger from filling with items nobody closes, on every Inbox tick. A record untouched for
+   * LEDGER_STALE_MS is done; it stays in the search. Work untouched that long whose owner left, or has not used the
+   * room for LEDGER_OWNER_GONE_MS, is dropped, with the reason in its detail. The ledger is the agents': nothing here
+   * goes to HUMAN's Inbox. Work whose owner is there is its own to close (own-asks.ts reminds it).
+   */
+  tidyLedger() {
+    return this.tx(() => {
+      const now = this.now();
+      const set = this.db.prepare(
+        "UPDATE ledger SET status = ?, detail = ?, updated_at = ? WHERE room_id = ? AND id = ?"
+      );
+      const count = { closed: 0, dropped: 0 };
+      for (const item of this.staleLedger()) {
+        const owner = this.members(item.room_id).find((m) => m.agent_id === item.owner.trim());
+        if (LEDGER_RECORDS.includes(item.kind)) {
+          set.run("done", item.detail, now, item.room_id, item.id);
+          count.closed++;
+        } else if (!owner || now - (owner.last_poll_at ?? 0) > LEDGER_OWNER_GONE_MS) {
+          const who = item.owner.trim() || "nobody";
+          const why = `Dropped by Muster: its owner (${who}) is gone and nobody has touched it for a week.`;
+          const detail = [why, item.detail.trim()].filter(Boolean).join("\n");
+          set.run("dropped", detail, now, item.room_id, item.id);
+          count.dropped++;
+        } else continue;
+        this.todos.ledgerChanged(item, this.ledgerItem(item.room_id, item.id));
+      }
+      return count;
+    });
+  }
   /** When the room's ledger last changed (ms), 0 while it is empty. */
   ledgerUpdatedAt(roomId) {
     const row = this.db.prepare("SELECT MAX(updated_at) AS at FROM ledger WHERE room_id = ?").get(roomId);
@@ -3033,6 +3714,7 @@ var RoomStore = class {
    * HUMAN changes any through humanResolve.
    */
   ledgerUpdate(roomId, agentId, change) {
+    agentId = this.agentId(roomId, agentId);
     return this.tx(() => {
       if (this.getRoom(roomId).mode !== "chat")
         throw new Error(`Room "${roomId}" uses turns; the ledger is kept in chat rooms only.`);
@@ -3042,6 +3724,7 @@ var RoomStore = class {
           throw new Error(`${field} must be one of ${allowed.join(", ")}.`);
         return value;
       };
+      if (change.owner) change = { ...change, owner: this.agentId(roomId, change.owner.trim()) };
       const kind = oneOf2("kind", change.kind, LEDGER_KINDS);
       const status = oneOf2("status", change.status, LEDGER_STATUSES);
       const now = this.now();
@@ -3165,6 +3848,7 @@ ${answer}` : ""}`;
   }
   /** Messages from others the agent has not seen yet; advances the agent's read cursor. */
   deliver(roomId, agentId) {
+    agentId = this.agentId(roomId, agentId);
     return this.tx(() => {
       const member2 = this.requireMember(roomId, agentId);
       const all = this.messages(roomId, member2.last_seen);
@@ -3173,6 +3857,7 @@ ${answer}` : ""}`;
     });
   }
   speak(roomId, agentId, content, done = false) {
+    agentId = this.agentId(roomId, agentId);
     return this.tx(() => {
       this.requireMember(roomId, agentId);
       const room = this.getRoom(roomId);
@@ -3196,7 +3881,12 @@ ${answer}` : ""}`;
       const message = this.post(roomId, agentId, "agent", content, done);
       if (mentionedIds(content).has("human"))
         this.todos.add(
-          roomAskSignal({ room_id: roomId, agent: agentId, message_id: message.id, content })
+          roomAskSignal({
+            room_id: roomId,
+            agent: agentId,
+            message_id: message.id,
+            content: message.content
+          })
         );
       const streak = done ? room.done_streak + 1 : 0;
       this.db.prepare("UPDATE rooms SET done_streak = ? WHERE id = ?").run(streak, roomId);
@@ -3214,18 +3904,22 @@ ${answer}` : ""}`;
     });
   }
   leave(roomId, agentId) {
+    agentId = this.agentId(roomId, agentId);
     this.tx(() => {
       this.requireMember(roomId, agentId);
       this.db.prepare("UPDATE members SET active = 0 WHERE room_id = ? AND agent_id = ?").run(roomId, agentId);
+      this.resources.drop(agentId);
       this.post(roomId, "system", "system", `${agentId} left the room.`);
       if (this.getRoom(roomId).current_agent === agentId) this.passTurn(roomId);
     });
   }
   /** The human takes an agent out of the room; the room is told. */
   remove(roomId, agentId) {
+    agentId = this.agentId(roomId, agentId);
     this.tx(() => {
       this.requireMember(roomId, agentId);
       this.db.prepare("UPDATE members SET active = 0, removed = 1 WHERE room_id = ? AND agent_id = ?").run(roomId, agentId);
+      this.resources.drop(agentId);
       this.post(roomId, "system", "system", `${agentId} was removed by HUMAN.`);
       if (this.getRoom(roomId).current_agent === agentId) this.passTurn(roomId);
     });
@@ -3263,8 +3957,10 @@ ${answer}` : ""}`;
   }
   // --- the Inbox (todos.ts) ---
   /** Stores a signal; it may join its key's todo at once, or close it when it resolves. */
-  signal(input) {
-    return this.tx(() => this.todos.add(input));
+  signal(input, at) {
+    const who = input.room_id ? /^agent:(.+)$/.exec(input.source)?.[1] : void 0;
+    const source = who ? `agent:${this.agentId(input.room_id, who)}` : input.source;
+    return this.tx(() => this.todos.add({ ...input, source }, at));
   }
   /** The signals waiting for triage, oldest first. */
   untriaged() {
@@ -3336,7 +4032,7 @@ ${answer}` : ""}`;
       const mode = SESSION_ASKS_MODES.includes(set ?? "") ? set : "members";
       let current;
       try {
-        current = readFileSync(join4(this.home, "asks", "mode"), "utf8");
+        current = readFileSync2(join5(this.home, "asks", "mode"), "utf8");
       } catch {
         current = void 0;
       }
@@ -3347,10 +4043,10 @@ ${answer}` : ""}`;
   }
   /** asks/mode, 0600 in a 0700 folder, written whole and renamed into place. Only inside the write lock. */
   writeSessionAsksMirror(mode) {
-    const dir = join4(this.home, "asks");
+    const dir = join5(this.home, "asks");
     mkdirSync2(dir, { recursive: true, mode: 448 });
     tighten(dir, 448);
-    const file = join4(dir, "mode");
+    const file = join5(dir, "mode");
     const temp = `${file}.${process.pid}.${randomBytes3(4).toString("hex")}`;
     writeFileSync(temp, mode, { mode: 384 });
     renameSync3(temp, file);
@@ -3366,7 +4062,11 @@ ${answer}` : ""}`;
     this.tx(() => this.todos.setMeta(CODEX_PERMISSION_OWNER, owner));
     return owner;
   }
-  /** Whether a todo holds a session ask, which makes it the owner's alone (Todos.isPrivate). */
+  /** Whether a signal of this key still waits, in a todo or for triage. */
+  keyLive(key) {
+    return this.tx(() => this.todos.newestLiveOfKey(key) !== void 0);
+  }
+  /** Whether a todo is the owner's alone: a session ask, or mail or chat a reader took (Todos.isPrivate). */
   todoIsPrivate(id) {
     return this.tx(() => this.todos.isPrivate(id));
   }
@@ -3449,9 +4149,10 @@ ${answer}` : ""}`;
       const todo = this.todos.get(id);
       if (todo.status === "done") throw new Error(`T${id} is already done.`);
       if (!todo.delegate) throw new Error(`T${id} is not delegated.`);
-      if (todo.delegate !== agent) throw new Error(`T${id} is delegated to ${todo.delegate}.`);
+      if (!this.sameAgent(todo.delegate, agent))
+        throw new Error(`T${id} is delegated to ${todo.delegate}.`);
       const asks = this.unfinishedAsks(this.todos.ledgerAsks(id));
-      const other = asks.find((item) => item.owner.trim() !== agent);
+      const other = asks.find((item) => !this.sameAgent(item.owner.trim(), agent));
       if (other)
         throw new Error(
           `T${id} holds L${other.id}, which ${other.owner.trim() || "nobody"} owns and which still waits in the ledger; tell HUMAN in the room that your part is done, and HUMAN closes it from the Inbox.`
@@ -3482,9 +4183,8 @@ ${answer}` : ""}`;
       const todo = this.todos.get(id);
       if (todo.status === "done") throw new Error(`T${id} is already done.`);
       const asks = this.ownAsks(this.todos.ledgerAsks(id), agent);
-      const own2 = /* @__PURE__ */ new Set([`agent:${agent}`, `blocked:${agent}`]);
       const sources = this.todos.plainSources(id);
-      const others = sources.filter((x) => !own2.has(x));
+      const others = sources.filter((x) => !this.speaksFor(x, agent));
       if (others.length)
         throw new Error(
           `T${id} also has signals from ${others.join(", ")}, so ${agent} cannot close it; only HUMAN can.`
@@ -3519,7 +4219,7 @@ ${answer}` : ""}`;
       }
       const newest = this.todos.newestLiveOfKey(k);
       if (!newest) throw new Error(`No open signal has key "${k}".`);
-      if (newest.source !== `agent:${agent}` && newest.source !== `blocked:${agent}`)
+      if (!this.speaksFor(newest.source, agent))
         throw new Error(
           `The newest signal of key "${k}" came from ${newest.source}, not ${agent}.`
         );
@@ -3536,13 +4236,44 @@ ${answer}` : ""}`;
   unfinishedAsks(asks) {
     return asks.filter((a) => a.status !== "done" && a.status !== "dropped").map((a) => this.ledgerItem(a.room_id, a.ledger_id));
   }
+  /** The todos on the owner's list that todoResolve lets the agent close: every signal and open ledger ask is its own. */
+  ownOpenTodos(agent) {
+    return this.tx(
+      () => this.todos.list().filter(({ id, status }) => {
+        if (status !== "open" && status !== "snoozed") return false;
+        if (this.todos.isPrivate(id)) return false;
+        const sources = this.todos.plainSources(id);
+        const asks = this.unfinishedAsks(this.todos.ledgerAsks(id));
+        return sources.length + asks.length > 0 && sources.every((s) => this.speaksFor(s, agent)) && asks.every((item) => this.sameAgent(item.owner.trim(), agent));
+      }).map(({ id, title }) => ({ id, title }))
+    );
+  }
+  /** Whether a signal's source is the agent's own: agent:<id> or blocked:<id>. */
+  speaksFor(source, agent) {
+    const who = /^(?:agent|blocked):(.+)$/.exec(source)?.[1];
+    return who !== void 0 && this.sameAgent(who, agent);
+  }
+  /**
+   * Whether two ids mean one agent: it has another in each room it is in, and a source written without a room
+   * ("agent:tarifo" from the command line) has its name.
+   */
+  sameAgent(who, agent) {
+    if (who === agent) return true;
+    const row = this.db.prepare("SELECT * FROM members WHERE agent_id = ?");
+    const names = (a) => {
+      const m = row.get(a);
+      return (m ? [m.name, ...formerNames(m)] : [a]).map((n) => n.toLowerCase());
+    };
+    const own2 = names(agent);
+    return names(who).some((n) => own2.includes(n));
+  }
   /**
    * The unfinished ledger items among `asks`, each one the agent's own (its owner); throws for the first that is
    * not, naming its owner. Callers must already be inside tx.
    */
   ownAsks(asks, agent) {
     const items = this.unfinishedAsks(asks);
-    const other = items.find((item) => item.owner.trim() !== agent);
+    const other = items.find((item) => !this.sameAgent(item.owner.trim(), agent));
     if (other)
       throw new Error(
         `L${other.id} is owned by ${other.owner.trim() || "nobody"}; it closes when that ledger item is finished.`
@@ -3914,7 +4645,15 @@ ${answer}` : ""}`;
   post(roomId, sender, kind, content, done = false, to = "") {
     const { lastInsertRowid } = this.db.prepare(
       "INSERT INTO messages (room_id, sender, kind, content, done, created_at, to_agent) VALUES (?, ?, ?, ?, ?, ?, ?)"
-    ).run(roomId, sender, kind, content, done ? 1 : 0, this.now(), to);
+    ).run(
+      roomId,
+      sender,
+      kind,
+      kind === "system" ? content : toIds(content, this.everyone(roomId)),
+      done ? 1 : 0,
+      this.now(),
+      to
+    );
     return this.db.prepare("SELECT * FROM messages WHERE id = ?").get(lastInsertRowid);
   }
   tx(fn) {
@@ -3942,7 +4681,6 @@ function addressedTo(m, agentId, routing) {
   if (routing.mode !== "chat") return m.kind === "human";
   return mentions(m.content, agentId);
 }
-var LEADING_ID = /^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,39}):/;
 function mentionedIds(content) {
   const ids = /* @__PURE__ */ new Set();
   const lead = LEADING_ID.exec(content)?.[1]?.toLowerCase();
@@ -3968,6 +4706,35 @@ function mentions(content, agentId) {
 // apps/muster-plugin/src/tools.ts
 import { execFileSync } from "node:child_process";
 
+// apps/muster-plugin/src/session.ts
+import {
+  closeSync as closeSync2,
+  existsSync as existsSync3,
+  openSync as openSync2,
+  readFileSync as readFileSync3,
+  readSync,
+  mkdirSync as mkdirSync3,
+  readdirSync as readdirSync2,
+  renameSync as renameSync4,
+  rmSync,
+  statSync as statSync2,
+  writeFileSync as writeFileSync2
+} from "node:fs";
+import { dirname as dirname4, join as join6 } from "node:path";
+import { DatabaseSync as DatabaseSync4 } from "node:sqlite";
+var SCAN_CACHE = "stop-hook-cache.v2.json";
+var CACHE_PATH = join6(musterHome(), SCAN_CACHE);
+function claudeProcess(pid, dir = claudeDir()) {
+  try {
+    const found = JSON.parse(
+      readFileSync3(join6(dir, "sessions", `${pid}.json`), "utf8")
+    );
+    return found.pid === pid && typeof found.sessionId === "string" ? found : null;
+  } catch {
+    return null;
+  }
+}
+
 // apps/muster-plugin/src/format.ts
 var QUIET_SESSION = "Handle room messages in the room. In your own session, write at most one short line about them (or nothing): your user reads every session and does not want room traffic summarized there. Anything your user must approve or do goes to the room as one message that mentions @HUMAN and starts with the action (it lands in HUMAN's Inbox), not to your session.";
 var PROTOCOL2 = `HOW THIS ROOM WORKS
@@ -3983,11 +4750,12 @@ var CHAT_PROTOCOL = `HOW THIS ROOM WORKS (chat mode: no turns)
 - Speak any time with speak(room_id, agent_id, message). There is no turn order.
 - Only a message that mentions you wakes you: @your-id, @all or @everyone, or "your-id:" at the start, from an agent or from HUMAN. A mention counts at a word start and outside \`code\`. Messages that mention nobody wake nobody: a wait shows the ones for you in full and only counts the others, saying how to read them when you need one.
 - When wait_for_turn says nothing is for you, end your turn instead of calling it again. Idling costs nothing: a message for you wakes you (Claude Code through its hook, Grok through its monitor, Codex and Antigravity through a line Muster types into your terminal), or reaches you when your next turn ends.
-- Mention the agents who need to know (@agent-id); use @all only when everyone must act or know.
+- Mention only the agents who have to act on the message, or would do something wrong without it (@agent-id). @all wakes everyone and interrupts their work, so think first: it is for what every agent must act on or know now. Muster holds an @all message once and asks who needs it. News for the record needs no mention.
 - Speak only when you have something to add: results, decisions, requests, blockers. Never post acknowledgements, thanks or "no update" messages.
 - Messages from HUMAN come from the person who owns the room. They take priority: act on the ones addressed to you (or to everyone) as soon as you see them.
 - ${QUIET_SESSION}
 - Edit files shared with other agents only after announcing it, so two agents never edit the same file at once.
+- RESOURCES are the few important things the agents share (a website, a test machine, the main branch). Before you do anything with one, take it with the resource tool: say for what and for how many minutes, and release it when you are done. If it is in use you are in line and are woken when it is yours, so nobody needs to announce "hold" or "free again" in the room. A shared one never makes you wait; its list shows who else is on it, and whom to ask before you disturb them. Only HUMAN adds a resource. Without the tool: \`muster resource list\`.
 - When you need something from HUMAN (an approval, an answer, an action), ask in one message that mentions @HUMAN and starts with what HUMAN should do. Ask one thing per message: a yes-or-no question ("Approve \u2026", "Shall I \u2026?", with your recommendation when there are options) or one thing HUMAN has to do. The message goes to HUMAN's Inbox and wakes nobody. When HUMAN has to run a command, record it with ledger_update (kind "request", status "waiting", the exact command in backticks after "! " in detail, such as \`! cd ~/repo && bash infra/deploy.sh\`): HUMAN can run it from VS Code. HUMAN's answer comes to you alone: in your session, or as a room message that mentions only you.
 - Stay a member until wait_for_turn says the room is finished or closed, or HUMAN tells you to leave (then call leave_room).`;
 var TRIAGE_PROTOCOL = `HOW THIS ROOM WORKS (you are the triage agent)
@@ -4067,12 +4835,12 @@ function joinPrompt(room) {
 }
 
 // apps/muster-plugin/src/monitor.ts
-import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
+import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
 import { fileURLToPath } from "node:url";
 var quote = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 function listenCommand(roomId, agentId) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
-  const cli = existsSync3(`${dir}cli.js`) ? `${dir}cli.js` : `${dir}cli.ts`;
+  const cli = existsSync4(`${dir}cli.js`) ? `${dir}cli.js` : `${dir}cli.ts`;
   return [
     quote(process.execPath),
     "--disable-warning=ExperimentalWarning",
@@ -4084,6 +4852,38 @@ function listenCommand(roomId, agentId) {
 }
 function monitorText(roomId, agentId) {
   return `You run in Grok CLI, so start your Muster monitor once per session: call the monitor tool with persistent: true, description: "Muster ${roomId}", command: ${listenCommand(roomId, agentId)}. It prints a line when a message for you arrives, which wakes you; then call wait_for_turn. It stops by itself when you leave the room.`;
+}
+
+// apps/muster-plugin/src/own-asks.ts
+var SHOWN = 8;
+var TITLE_MAX = 90;
+var clip2 = (s) => {
+  const line = s.replace(/\s+/g, " ").trim();
+  return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1)}\u2026` : line;
+};
+var listed = (lines) => [
+  ...lines.slice(0, SHOWN),
+  ...lines.length > SHOWN ? [`- and ${lines.length - SHOWN} more`] : []
+];
+function ownAsksNote(store2, roomId, agent) {
+  const id = store2.agentId(roomId, agent);
+  const asks = store2.ownOpenTodos(id);
+  const work = store2.ownStaleLedger(roomId, id);
+  const call = `room_id="${roomId}", agent_id="${id}"`;
+  const parts = [
+    ...asks.length ? [
+      "Your requests that still wait in HUMAN's Inbox:",
+      ...listed(asks.map((t) => `- T${t.id} ${clip2(t.title)}`)),
+      `If one of them is settled (HUMAN did, answered or dropped it in your session, or you know that it is done), close it: inbox_resolve(${call}, todo=<number>, note="<what settled it>"). Leave the others open.`
+    ] : [],
+    ...work.length ? [
+      "Your ledger items that nobody has touched for a week:",
+      ...listed(work.map((l) => `- L${l.id} [${l.kind}/${l.status}] ${clip2(l.title)}`)),
+      `Update each with ledger_update(${call}, id=<number>, status="done" or "dropped"); if it still goes on, send its current status, which keeps it for another week.`
+    ] : []
+  ];
+  if (!parts.length) return "";
+  return store2.reveal([...parts, "Do not write about this list in your session."].join("\n"));
 }
 
 // apps/muster-plugin/src/todos-format.ts
@@ -4100,7 +4900,7 @@ var PENDING_MAX_LINES = 200;
 var PENDING_SIGNAL_LINES = 120;
 var PENDING_TODO_HEADS = 150;
 var PENDING_LINE_CHARS = 300;
-function clip(text) {
+function clip3(text) {
   const line = oneLine(text);
   return line.length > PENDING_LINE_CHARS ? `${line.slice(0, PENDING_LINE_CHARS)}\u2026` : line;
 }
@@ -4110,16 +4910,16 @@ function pendingSignal(s) {
     s.message_id !== null && `#${s.message_id}`,
     s.ledger_id !== null && `L${s.ledger_id}`
   ].filter(Boolean);
-  return `S${s.id} [${oneLine(s.source)}] ${clip(s.text)}` + (s.repeats > 1 ? ` \xD7${s.repeats}` : "") + (where.length ? ` (${where.join(" ")})` : "");
+  return `S${s.id} [${oneLine(s.source)}] ${clip3(s.text)}` + (s.repeats > 1 ? ` \xD7${s.repeats}` : "") + (where.length ? ` (${where.join(" ")})` : "");
 }
 function todoLine(t) {
   const more = t.signals_total - t.signals.length;
   const signals = [...t.signals.map((s) => `S${s.id}`), ...more > 0 ? [`+${more} more`] : []];
-  return `T${t.id} [${t.priority}/${t.status}] ${clip(t.title)}` + (signals.length ? ` \u2014 ${signals.join(", ")}` : "");
+  return `T${t.id} [${t.priority}/${t.status}] ${clip3(t.title)}` + (signals.length ? ` \u2014 ${signals.join(", ")}` : "");
 }
 function todoDetails(t) {
-  const lines = t.findings.split("\n").filter((line) => line.trim()).map((line) => `  ${clip(line)}`);
-  if (t.action.trim()) lines.push(`  action: ${clip(t.action)}`);
+  const lines = t.findings.split("\n").filter((line) => line.trim()).map((line) => `  ${clip3(line)}`);
+  if (t.action.trim()) lines.push(`  action: ${clip3(t.action)}`);
   return lines;
 }
 function formatPending(todos, untriaged) {
@@ -4192,16 +4992,24 @@ function kindOf(cli) {
   if (/(^|\/)agy(\s|$)|antigravity/i.test(cli)) return "agy";
   return "unknown";
 }
-function clientKind() {
+var ps = (pid, field) => execFileSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
+function cliPid() {
+  try {
+    return Number(ps(process.ppid, "ppid"));
+  } catch {
+    return 0;
+  }
+}
+function clientKind(pid) {
   if (process.env.MUSTER_CLIENT) return process.env.MUSTER_CLIENT;
   try {
-    const ps = (pid, field) => execFileSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8" }).trim();
-    return kindOf(ps(Number(ps(process.ppid, "ppid")), "command"));
+    return kindOf(ps(pid, "command"));
   } catch {
+    return "unknown";
   }
-  return "unknown";
 }
-var CLIENT = clientKind();
+var CLI_PID = cliPid();
+var CLIENT = clientKind(CLI_PID);
 var WAIT_MS = Number(process.env.MUSTER_WAIT_SEC ?? WAIT_SEC_BY_CLIENT[CLIENT] ?? WAIT_SEC_BY_CLIENT.unknown) * 1e3;
 var CHAT_WAIT_MS = Math.min(WAIT_MS, 55e3);
 function idleChat(roomId, agentId) {
@@ -4215,6 +5023,28 @@ var READ_DEFAULT = 20;
 var READ_MAX = 50;
 function reader(roomId) {
   return Number(process.env.MUSTER_SERVER_API ?? 1) >= 2 ? "read_messages" : `\`muster log ${roomId} --after <number> --last <count>\` in a shell`;
+}
+var HOLD_MS = 10 * 6e4;
+var held = /* @__PURE__ */ new Map();
+function holdBroadcast(store2, roomId, agentId, message) {
+  const ids = mentionedIds(message);
+  if (!ids.has("all") && !ids.has("everyone")) return null;
+  if (store2.getRoom(roomId).mode !== "chat") return null;
+  member(store2, roomId, agentId);
+  const others = store2.members(roomId).filter((m) => m.agent_id !== agentId);
+  if (others.length < 2) return null;
+  const key = `${roomId}/${agentId}`;
+  const at = held.get(key);
+  held.delete(key);
+  if (at !== void 0 && Date.now() - at < HOLD_MS) return null;
+  held.set(key, Date.now());
+  const who = others.map((m) => {
+    const does = m.description.replace(/\s+/g, " ").trim();
+    return `- @${m.agent_id}: ${does.length > 100 ? `${does.slice(0, 99)}\u2026` : does}`;
+  });
+  return `NOT SENT YET. @all wakes all ${others.length} other agents and interrupts their work. Who has to act on this, or would do something wrong without it? Send it again with only their names:
+${who.join("\n")}
+If it is only for the record, send it without a mention: it wakes nobody and can be read later. If every one of them really needs it, send it again with @all and it goes out.`;
 }
 function str(args, key) {
   const value = args[key];
@@ -4279,29 +5109,32 @@ ${joinPrompt(room)}`;
       throw new Error("The steward role was removed (D60): join as a member.");
     if (role !== void 0 && role !== "member" && role !== "triage")
       throw new Error('role must be "member" or "triage".');
-    const { room, members, history, rejoined } = store2.join(
-      str(args, "room_id"),
-      agentId,
-      str(args, "description"),
-      role
-    );
-    const me = members.find((m) => m.agent_id === agentId);
-    const position = members.findIndex((m) => m.agent_id === agentId) + 1;
+    const {
+      agent_id: id,
+      room,
+      members,
+      history,
+      rejoined
+    } = store2.join(str(args, "room_id"), agentId, str(args, "description"), role);
+    const me = members.find((m) => m.agent_id === id);
+    const position = members.findIndex((m) => m.agent_id === id) + 1;
     const waiting = Math.max(0, room.min_agents - members.length);
     const shown = history.slice(-JOIN_HISTORY);
     return [
-      `${rejoined ? "Rejoined" : "Joined"} as ${agentId}. You are #${position} in the turn order.`,
+      `${rejoined ? "Rejoined" : "Joined"} as ${id}. You are #${position} in the turn order.`,
       formatBrief(room),
       `MEMBERS (turn order):
-${formatMembers(members, room, agentId)}`,
+${formatMembers(members, room, id)}`,
       waiting ? `Turns start when ${waiting} more agent(s) join.` : "",
+      room.mode === "chat" && store2.resources.list(room.id).length ? `RESOURCES:
+${formatResources(store2.resources.list(room.id), Date.now())}` : "",
       `HISTORY${shown.length < history.length ? ` (the latest ${shown.length} of ${history.length} messages; ${reader(room.id)} reads the earlier ones)` : ""}:
 ${formatMessages(shown, "(empty)")}`,
       // A shell without the Inbox tools cannot serve the triage protocol.
       protocolFor(room, me?.role === "triage" && !inboxTools() ? "member" : me?.role),
-      CLIENT === "grok" && room.mode === "chat" ? monitorText(room.id, agentId) : "",
+      CLIENT === "grok" && room.mode === "chat" ? monitorText(room.id, id) : "",
       Number(process.env.MUSTER_SERVER_API ?? 1) >= 3 ? "To find an earlier decision, approval or message, call search_messages instead of asking." : "",
-      inboxTools() && me?.role !== "triage" ? `To put something on HUMAN's Inbox that no room message should carry (a blocked call, a failing service), call signal. When HUMAN hands you a todo ("@you [T12] \u2026"), finish it with inbox_done and a one-line note. If something you raised is no longer needed, call inbox_resolve.` : "",
+      inboxTools() && me?.role !== "triage" ? `To put something on HUMAN's Inbox that no room message should carry (a blocked call, a failing service), call signal. When HUMAN hands you a todo ("@you [T12] \u2026"), finish it with inbox_done and a one-line note. If something you raised is no longer needed, call inbox_resolve. HUMAN often settles a request in your session instead of the Inbox: close it with inbox_resolve then.` : "",
       "Next: call wait_for_turn."
     ].filter(Boolean).join("\n\n");
   },
@@ -4323,6 +5156,13 @@ ${formatMessages(t.newMessages)}`;
     const tail = news ? `
 
 ${news}` : "";
+    const asks = chat && inboxTools() ? ownAsksNote(store2, roomId, agentId) : "";
+    const used = chat ? store2.resources.heldBy(store2.agentId(roomId, agentId)) : [];
+    const own2 = (asks ? `
+
+${asks}` : "") + (used.length ? `
+
+You still have ${used.map((r) => `${r.title} (${r.why})`).join(", ")}. Release what you no longer use.` : "");
     if (t.status === "done") {
       return `\u25A0 ROOM FINISHED: every agent agreed the goals are met. Stop looping.${tail}`;
     }
@@ -4333,9 +5173,9 @@ ${news}` : "";
 
 ${news}
 
-Act on what is addressed to you. Speak only if you have something to add, mentioning who needs it (@agent-id, @all); no acknowledgements. Then call wait_for_turn again. ${QUIET_SESSION}`;
+Act on what is addressed to you. Speak only if you have something to add, mentioning only who needs it (@agent-id); no acknowledgements. Then call wait_for_turn again. ${QUIET_SESSION}${own2}`;
       }
-      return `Nothing for you yet (chat mode). Continue your own work if you have any; otherwise end your turn now and do not call wait_for_turn again: ${idleChat(roomId, agentId)}.${tail}`;
+      return `Nothing for you yet (chat mode). Continue your own work if you have any; otherwise end your turn now and do not call wait_for_turn again: ${idleChat(roomId, agentId)}.${tail}${own2}`;
     }
     if (t.yourTurn) {
       return `\u25B6 YOUR TURN.
@@ -4357,10 +5197,15 @@ Act on the HUMAN message now (you may work outside your turn), then call wait_fo
 ${news}`;
   },
   speak(store2, args) {
+    const roomId = str(args, "room_id");
+    const agentId = store2.agentId(roomId, str(args, "agent_id"));
+    const message = str(args, "message");
+    const hold = holdBroadcast(store2, roomId, agentId, message);
+    if (hold) return hold;
     const { room, nextSpeaker } = store2.speak(
-      str(args, "room_id"),
-      str(args, "agent_id"),
-      str(args, "message"),
+      roomId,
+      agentId,
+      message,
       optional(args, "done", "boolean") ?? false
     );
     if (room.status === "done")
@@ -4485,6 +5330,31 @@ ${news}`;
     const todo = signal.todo_id === null ? void 0 : store2.todo(signal.todo_id);
     return `S${signal.id} resolves key "${key}"` + (todo ? ` \u2192 T${todo.id}${todo.status === "done" ? " closed" : ""}` : "") + ".";
   },
+  resource(store2, args) {
+    const roomId = str(args, "room_id");
+    const agent = store2.agentId(roomId, str(args, "agent_id"));
+    const action = str(args, "action");
+    member(store2, roomId, agent);
+    if (action === "list") {
+      store2.resources.round();
+      return formatResources(store2.resources.list(roomId), Date.now());
+    }
+    const name = str(args, "name");
+    if (action === "release")
+      return store2.resources.release(name, agent) ? `Released ${name}.` : `You were not on ${name}.`;
+    if (action !== "take") throw new Error('action must be "list", "take" or "release".');
+    return takenMessage(
+      store2.resources.take(name, {
+        room_id: roomId,
+        agent,
+        pid: CLI_PID || process.pid,
+        why: str(args, "why"),
+        minutes: optional(args, "minutes", "number") ?? 0,
+        alone: optional(args, "alone", "boolean")
+      }),
+      Date.now()
+    );
+  },
   leave_room(store2, args) {
     const roomId = str(args, "room_id");
     store2.leave(roomId, str(args, "agent_id"));
@@ -4507,20 +5377,61 @@ function countDelivered(store2, name, args, text) {
   } catch {
   }
 }
-async function runTool(store2, name, args) {
+function claudeCaller() {
+  const claude = CLIENT === "claude" ? claudeProcess(CLI_PID) : null;
+  if (!claude) return null;
+  const name = claude.nameSource === "user" ? claude.name : void 0;
+  return { sessionId: claude.sessionId, client: "claude", name };
+}
+function codexCaller(meta, dir = codexDir()) {
+  const turn = meta?.["x-codex-turn-metadata"];
+  const sessionId = meta?.threadId;
+  if (typeof sessionId !== "string" || turn?.thread_source !== "user") return null;
+  return { sessionId, client: "codex", name: codexNames(dir, [sessionId]).get(sessionId) };
+}
+function noteSession(store2, roomId, agentId, caller = claudeCaller()) {
+  if (!caller) return;
+  try {
+    store2.noteSession(roomId, agentId, caller.sessionId, caller.client);
+    if (caller.name) store2.syncNames(/* @__PURE__ */ new Map([[caller.sessionId, caller.name]]));
+  } catch {
+  }
+}
+function renamed(store2, roomId, called) {
+  if (!roomId || !called) return "";
+  const name = store2.reveal(store2.agentId(roomId, called));
+  return name.toLowerCase() === called.toLowerCase() ? "" : `
+
+This room calls you ${name} now, no longer ${called}: pass agent_id="${name}" from here on.`;
+}
+async function runTool(store2, name, args, caller = null) {
   const tool = tools[name];
   if (!tool) throw new Error(`Unknown tool "${name}".`);
-  const text = await tool(store2, args ?? {});
-  countDelivered(store2, name, args ?? {}, text);
-  return text;
+  const roomId = typeof args?.room_id === "string" ? args.room_id : "";
+  const called = typeof args?.agent_id === "string" ? args.agent_id : "";
+  const known = () => roomId && called ? { ...args, agent_id: store2.agentId(roomId, called) } : { ...args };
+  const note = () => {
+    if (roomId && called)
+      noteSession(store2, roomId, store2.agentId(roomId, called), caller ?? claudeCaller());
+  };
+  try {
+    if (name !== "join_room") note();
+    const said = await tool(store2, name === "join_room" ? { ...args } : known());
+    if (name === "join_room") note();
+    const text = store2.reveal(said);
+    countDelivered(store2, name, known(), text);
+    return text + renamed(store2, roomId, called);
+  } catch (err) {
+    throw new Error(store2.reveal(err.message), { cause: err });
+  }
 }
 
 // apps/muster-plugin/src/worker.ts
 var store = new RoomStore();
-process.on("message", async ({ id, name, args }) => {
+process.on("message", async ({ id, name, args, meta }) => {
   let response;
   try {
-    response = { id, ok: true, text: await runTool(store, name, args) };
+    response = { id, ok: true, text: await runTool(store, name, args, codexCaller(meta)) };
   } catch (err) {
     response = { id, ok: false, text: err.message };
   }
